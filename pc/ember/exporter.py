@@ -65,7 +65,7 @@ class AudioExporter:
 
         if song.video_id.startswith("local_"):
             local_candidate = Path(song.video_id.replace("local_", "", 1))
-            if local_candidate.exists():
+            if local_candidate.is_file():
                 src_path = local_candidate
                 ext = local_candidate.suffix.lstrip(".").lower() or "m4a"
 
@@ -86,7 +86,7 @@ class AudioExporter:
             # Download audio stream directly
             stream_url = song.stream_url
             if not stream_url:
-                stream_url = self.resolver.resolve(song.video_id)
+                stream_url, _, _ = self.resolver.resolve(song.video_id)
             if not stream_url:
                 raise RuntimeError(f"Could not resolve audio stream for track: {song.title}")
 

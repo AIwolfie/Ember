@@ -45,7 +45,14 @@ def _get_catalog() -> CatalogSource:
 def _get_stream_resolver() -> StreamResolver:
     global _stream_resolver
     if _stream_resolver is None:
-        _stream_resolver = StreamResolver()
+        # Chaquopy uses mobile clients without a desktop JavaScript runtime.
+        _stream_resolver = StreamResolver(overrides={
+            "js_runtimes": {},
+            "extractor_args": {"youtube": {
+                "player_client": ["android", "ios"],
+                "player_skip": ["webpage", "configs", "js"],
+            }},
+        })
     return _stream_resolver
 
 

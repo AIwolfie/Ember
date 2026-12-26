@@ -88,7 +88,7 @@ chaquopy {
     }
     sourceSets {
         getByName("main") {
-            srcDir("../../../ember")
+            srcDir("../../../pc/ember")
         }
     }
 }

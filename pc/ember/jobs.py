@@ -61,7 +61,7 @@ class SearchJob(CancellableJob):
         if self.is_cancelled:
             return
         try:
-            results = self.catalog.search(self.query, self.limit)
+            results = self.catalog.search(self.query, filter_type="songs", limit=self.limit)
             if self.is_cancelled:
                 return
             self.signals.done.emit(self.query, results)
@@ -322,7 +322,7 @@ class PlaylistImportJob(CancellableJob):
                     if not query:
                         continue
                     try:
-                        matches = self.catalog.search(query, limit=1)
+                        matches = self.catalog.search(query, filter_type="songs", limit=1)
                         if matches:
                             songs.append(matches[0])
                     except Exception:

@@ -208,7 +208,11 @@ class PlaybackCore(QObject):
         self._lifecycle("switch_timeout")
         self._switching = False
         self._loaded_id = None
-        self.player.stop()  # Prevents late-arriving stream from taking over
+        self._wanted = None
+        if self._active_load_job is not None:
+            self._active_load_job.cancel()
+            self._active_load_job = None
+        self.player.stop()
         self.loading_changed.emit(False)
         self.notice.emit("that track wouldn't open")
         self._error_streak += 1
@@ -305,7 +309,7 @@ class PlaybackCore(QObject):
         self.cursor = start
         self.queue_changed.emit(self.queue)
         self.cursor_changed.emit(start)
-        self.play(self.queue[start], expand=True)
+        self.play(self.queue[start])
 
     def play(self, song: Optional[Song], expand: Optional[bool] = None) -> None:
         """Queue and begin stream resolution for a given song."""
@@ -314,7 +318,7 @@ class PlaybackCore(QObject):
         if expand is None:
             expand = self.auto_queue
 
-        slot = self.index_of(song.video_id)
+        slot = self.cursor if self.current is song else self.index_of(song.video_id)
         if slot < 0:
             self.queue = [song]
             self.cursor = 0
@@ -324,6 +328,7 @@ class PlaybackCore(QObject):
             self.cursor = slot
             self.cursor_changed.emit(slot)
 
+        self._cancel_radio()
         self._generation += 1
         self._wanted = song.video_id
         # An explicit play is the user asking to try this track again, so the
@@ -346,7 +351,7 @@ class PlaybackCore(QObject):
         # _switching True and freezes the player for good.
         self._arm_switch_watchdog()
         self._start_load(song)
-        if expand:
+        if expand and self.auto_queue and not song.video_id.startswith("local_"):
             # Parallel background recommendation fetch
             self._start_radio(song.video_id)
 
@@ -394,7 +399,7 @@ class PlaybackCore(QObject):
         p = Path(file_path)
         if not p.is_file():
             return
-        video_id = f"local_{p.stem}"
+        video_id = f"local_{p.resolve()}"
         song = Song(
             video_id=video_id,
             title=p.stem,
@@ -402,19 +407,7 @@ class PlaybackCore(QObject):
             duration="",
             artwork_url="",
         )
-        self.queue = [song]
-        self.cursor = 0
-        self.queue_changed.emit(self.queue)
-        self.cursor_changed.emit(0)
-
-        self._loaded_id = song.video_id
-        self._wanted = song.video_id
-        self._switching = False
-        self.song_changed.emit(song)
-        self.player.setSource(QUrl.fromLocalFile(str(p.resolve())))
-        self.player.play()
-        self.playing_changed.emit(True)
-        log.info("Playing local audio file: %s", p)
+        self.adopt([song])
 
     # --------------------------------------------------------------- transport
     @property
@@ -479,7 +472,7 @@ class PlaybackCore(QObject):
             if wrap is not None:
                 self.play_at(wrap)
                 return
-        if not self.queue or self._extending:
+        if not self.queue or self._extending or not self.auto_queue or self.queue[-1].video_id.startswith("local_"):
             return
 
         # Tail of the queue: ask the recommendation graph for more, then advance.
@@ -632,6 +625,16 @@ class PlaybackCore(QObject):
     def set_auto_queue(self, enabled: bool) -> None:
         """Toggle endless queue auto-expansion."""
         self.auto_queue = bool(enabled)
+        if not self.auto_queue:
+            self._cancel_radio()
+
+    def _cancel_radio(self) -> None:
+        if self._active_radio_job is not None:
+            self._active_radio_job.cancel()
+            self._active_radio_job = None
+        self._radio_seed = None
+        self._extending = False
+        self._advance_after_extend = False
 
     # ------------------------------------------------------------- entry points
     def open_link(self, url: str) -> None:
@@ -737,12 +740,12 @@ class PlaybackCore(QObject):
         self._error_streak = 0
 
     def _on_radio_ready(self, seed_id: str, songs: list) -> None:
+        if seed_id != self._radio_seed:
+            if not self._extending:
+                self._advance_after_extend = False
+            return
         self._active_radio_job = None
         self._extending = False
-        # Ignore results from outdated radio jobs
-        if seed_id != self._radio_seed:
-            self._advance_after_extend = False
-            return
         current = self.current
         if current is None or current.video_id != seed_id or not songs:
             self._advance_after_extend = False
@@ -770,6 +773,8 @@ class PlaybackCore(QObject):
                 self.play_at(0)
 
     def _on_radio_failed(self, seed_id: str, message: str) -> None:
+        if seed_id != self._radio_seed:
+            return
         self._active_radio_job = None
         self._extending = False
         log.debug("radio unavailable for %s: %s", seed_id, message)
@@ -872,9 +877,6 @@ class PlaybackCore(QObject):
             self.player.setPosition(0)
             self.player.play()
             self._ended_id = None  # same source again — let it end a second time
-            return
-        if self.repeat_mode == "all" and self.cursor + 1 >= len(self.queue) and self.queue:
-            self.play_at(0)
             return
         self.forward(force=True)
 
