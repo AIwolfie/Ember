@@ -213,15 +213,8 @@ class SharedUI {
                           duration: Duration(seconds: 2),
                         ),
                       );
-                      final radioTracks = await RecommenderService.instance
-                          .getRecommendations(
-                        [videoId],
-                        currentArtist: track['artist'],
-                        limit: 20,
-                      );
-                      audioBloc.add(
-                        AudioPlayQueue([track, ...radioTracks], startIndex: 0),
-                      );
+                      // The audio queue fills radio in the background.
+                      audioBloc.add(AudioPlayQueue([track]));
                     },
                   ),
                   ListTile(
@@ -411,7 +404,6 @@ class SharedUI {
   static void playFromList(BuildContext context, List<Map<String, String>> list, int index) {
     HapticFeedback.selectionClick();
     context.read<AudioBloc>().add(AudioPlayQueue(list, startIndex: index));
-    context.read<StorageBloc>().add(StorageAddPlayHistory(list[index]));
   }
 
   static Widget buildHorizontalList(List<Map<String, String>> items, {String listId = 'default'}) {
@@ -435,6 +427,7 @@ class SharedUI {
               color: Colors.transparent,
               child: InkWell(
                 onLongPress: () => showTrackOptions(context, track),
+                onTapDown: (_) => context.read<AudioBloc>().prepareTrack(track),
                 onTap: () => handleItemTap(context, track, items, index),
                 borderRadius: BorderRadius.circular(12),
                 splashColor: Colors.white12,
@@ -463,6 +456,20 @@ class SharedUI {
                                 ),
                               ),
                               BlocBuilder<AudioBloc, AudioState>(
+                                buildWhen: (prev, curr) {
+                                  final id = track['videoId'] ?? '';
+                                  if (id.isEmpty) return false;
+                                  final prevActive =
+                                      prev.currentTrack?['videoId'] == id;
+                                  final currActive =
+                                      curr.currentTrack?['videoId'] == id;
+                                  if (!prevActive && !currActive) return false;
+                                  return prevActive != currActive ||
+                                      prev.playerState?.playing !=
+                                          curr.playerState?.playing ||
+                                      prev.isFetchingStream !=
+                                          curr.isFetchingStream;
+                                },
                                 builder: (context, audioState) {
                                   if (track['videoId'] != null &&
                                       track['videoId']!.isNotEmpty &&
@@ -566,6 +573,7 @@ class SharedUI {
                     child: Material(
                       color: Colors.transparent,
                       child: InkWell(
+                        onTapDown: (_) => context.read<AudioBloc>().prepareTrack(track),
                         onTap: () =>
                             handleItemTap(context, track, items, flatIndex),
                         onLongPress: () => showTrackOptions(context, track),
@@ -613,6 +621,20 @@ class SharedUI {
                                       ),
                                     ),
                                     BlocBuilder<AudioBloc, AudioState>(
+                                      buildWhen: (prev, curr) {
+                                        final id = track['videoId'] ?? '';
+                                        if (id.isEmpty) return false;
+                                        final prevActive =
+                                            prev.currentTrack?['videoId'] == id;
+                                        final currActive =
+                                            curr.currentTrack?['videoId'] == id;
+                                        if (!prevActive && !currActive) {
+                                          return false;
+                                        }
+                                        return prevActive != currActive ||
+                                            prev.playerState?.playing !=
+                                                curr.playerState?.playing;
+                                      },
                                       builder: (context, audioState) {
                                         if (track['videoId'] != null &&
                                             track['videoId']!.isNotEmpty &&
@@ -897,6 +919,7 @@ class _SwipeableQuickPicksGridState extends State<SwipeableQuickPicksGrid> {
                       child: Material(
                         color: Colors.transparent,
                         child: InkWell(
+                          onTapDown: (_) => context.read<AudioBloc>().prepareTrack(track),
                           onTap: () => SharedUI.handleItemTap(context, track, widget.items, internalIndex),
                           onLongPress: () => SharedUI.showTrackOptions(context, track),
                           borderRadius: BorderRadius.circular(8),
@@ -923,6 +946,24 @@ class _SwipeableQuickPicksGridState extends State<SwipeableQuickPicksGrid> {
                                         ),
                                       ),
                                       BlocBuilder<AudioBloc, AudioState>(
+                                        buildWhen: (prev, curr) {
+                                          final id = track['videoId'] ?? '';
+                                          if (id.isEmpty) return false;
+                                          final prevActive =
+                                              prev.currentTrack?['videoId'] ==
+                                                  id;
+                                          final currActive =
+                                              curr.currentTrack?['videoId'] ==
+                                                  id;
+                                          if (!prevActive && !currActive) {
+                                            return false;
+                                          }
+                                          return prevActive != currActive ||
+                                              prev.playerState?.playing !=
+                                                  curr.playerState?.playing ||
+                                              prev.isFetchingStream !=
+                                                  curr.isFetchingStream;
+                                        },
                                         builder: (context, audioState) {
                                           if (track['videoId'] != null &&
                                               track['videoId']!.isNotEmpty &&

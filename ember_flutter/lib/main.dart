@@ -7,10 +7,12 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
 import 'package:ember_flutter/blocs/audio/audio_state.dart';
 import 'package:ember_flutter/blocs/storage/storage_bloc.dart';
+import 'package:ember_flutter/blocs/storage/storage_event.dart';
 import 'package:ember_flutter/screens/about/about_screen.dart';
 import 'package:ember_flutter/screens/download/bloc/download_bloc.dart';
 import 'package:ember_flutter/screens/home/bloc/home_bloc.dart';
 import 'package:ember_flutter/screens/home/bloc/home_event.dart';
+import 'package:ember_flutter/screens/home/bloc/home_state.dart';
 import 'package:ember_flutter/screens/home/home_screen.dart';
 import 'package:ember_flutter/screens/library/library_screen.dart';
 import 'package:ember_flutter/screens/onboarding/onboarding_screen.dart';
@@ -56,7 +58,11 @@ void main() async {
       providers: [
         BlocProvider<StorageBloc>.value(value: storageBloc),
         BlocProvider<ThemeCubit>(create: (_) => ThemeCubit()),
-        BlocProvider<AudioBloc>(create: (_) => AudioBloc()),
+        BlocProvider<AudioBloc>(
+          create: (_) => AudioBloc(
+            onTrackStarted: (track) => storageBloc.add(StorageAddPlayHistory(track)),
+          ),
+        ),
         BlocProvider<DownloadBloc>(create: (_) => DownloadBloc()),
         BlocProvider<HomeBloc>(
           create: (_) => HomeBloc()..add(const HomeLoadRequested()),
@@ -122,6 +128,20 @@ class MainLayout extends StatefulWidget {
 
 class _MainLayoutState extends State<MainLayout> {
   int _currentIndex = 0;
+  final _searchFocus = FocusNode();
+
+  void _selectTab(int index) {
+    if (index == 0 && _currentIndex != 0) {
+      context.read<HomeBloc>().add(const HomeSoftRefreshRequested());
+    }
+    setState(() => _currentIndex = index);
+    if (index == 1) {
+      _searchFocus.requestFocus();
+    } else {
+      _searchFocus.unfocus();
+    }
+  }
+
   bool _isExitDialogOpen = false;
   StreamSubscription<bool>? _updateSub;
 
@@ -293,6 +313,7 @@ class _MainLayoutState extends State<MainLayout> {
 
   @override
   void dispose() {
+    _searchFocus.dispose();
     _updateSub?.cancel();
     super.dispose();
   }
@@ -310,14 +331,14 @@ class _MainLayoutState extends State<MainLayout> {
         child: Scaffold(
         backgroundColor: YTColors.background,
         extendBody: true,
-        body: BlocBuilder<AudioBloc, AudioState>(
-          builder: (context, audioState) {
-            final topColor =
-                audioState.dominantColor ?? const Color(0xFF6B1B1B);
-            return Stack(
-              children: [
-                if (_currentIndex == 0) // Only on home screen
-                  Positioned(
+        body: Stack(
+          children: [
+            if (_currentIndex == 0) // Only on home screen
+              BlocSelector<AudioBloc, AudioState, Color?>(
+                selector: (state) => state.dominantColor,
+                builder: (context, dominantColor) {
+                  final topColor = dominantColor ?? const Color(0xFF6B1B1B);
+                  return Positioned(
                     top: 0,
                     left: 0,
                     right: 0,
@@ -336,79 +357,112 @@ class _MainLayoutState extends State<MainLayout> {
                         ),
                       ),
                     ),
-                  ),
-                NestedScrollView(
-                  physics: const ClampingScrollPhysics(),
-                  headerSliverBuilder:
-                      (BuildContext context, bool innerBoxIsScrolled) {
-                    return [
-                      if (_currentIndex ==
-                          0) // Only show top bar on home screen
-                        SliverAppBar(
-                          floating: true,
-                          snap: true,
-                          backgroundColor:
-                              Colors.transparent, // transparent for gradient
-                          surfaceTintColor: Colors.transparent,
-                          title: Row(
-                            children: [
-                              const Icon(
-                                Icons.whatshot,
-                                color: Colors.orangeAccent,
-                                size: 32,
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                'Ember',
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .displayMedium
-                                    ?.copyWith(
-                                      fontWeight: FontWeight.bold,
-                                      letterSpacing: 1.2,
-                                    ),
-                              ),
-                            ],
+                  );
+                },
+              ),
+            NestedScrollView(
+              physics: const ClampingScrollPhysics(),
+              headerSliverBuilder:
+                  (BuildContext context, bool innerBoxIsScrolled) {
+                return [
+                  if (_currentIndex ==
+                      0) // Only show top bar on home screen
+                    SliverAppBar(
+                      floating: true,
+                      snap: true,
+                      backgroundColor:
+                          Colors.transparent, // transparent for gradient
+                      surfaceTintColor: Colors.transparent,
+                      title: Row(
+                        children: [
+                          const Icon(
+                            Icons.whatshot,
+                            color: Colors.orangeAccent,
+                            size: 32,
                           ),
-                          actions: [
-                            IconButton(
-                              icon: const Icon(
-                                Icons.search_rounded,
-                                color: Colors.white,
-                              ),
-                              tooltip: 'Search',
-                              onPressed: () {
-                                setState(() {
-                                  _currentIndex = 1;
-                                });
-                              },
-                            ),
-                            IconButton(
-                              icon: const Icon(
-                                Icons.settings_outlined,
-                                color: Colors.white70,
-                              ),
-                              tooltip: 'Settings',
-                              onPressed: () => showSettingsSheet(context),
-                            ),
-                            const SizedBox(width: 8),
-                          ],
+                          const SizedBox(width: 8),
+                          Text(
+                            'Ember',
+                            style: Theme.of(context)
+                                .textTheme
+                                .displayMedium
+                                ?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 1.2,
+                                ),
+                          ),
+                        ],
+                      ),
+                      actions: [
+                        BlocSelector<HomeBloc, HomeState, bool>(
+                          selector: (s) => s is HomeLoaded && s.isRefreshing,
+                          builder: (context, isRefreshing) {
+                            return IconButton(
+                              icon: isRefreshing
+                                  ? SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: YTColors.primary,
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.refresh_rounded,
+                                      color: Colors.white70,
+                                    ),
+                              tooltip: 'Refresh',
+                              onPressed: isRefreshing
+                                  ? null
+                                  : () {
+                                      HapticFeedback.lightImpact();
+                                      final homeState =
+                                          context.read<HomeBloc>().state;
+                                      final activeMood = homeState is HomeLoaded
+                                          ? homeState.activeMood
+                                          : null;
+                                      context.read<HomeBloc>().add(
+                                            HomeLoadRequested(
+                                              forceRefresh: true,
+                                              mood: activeMood,
+                                            ),
+                                          );
+                                    },
+                            );
+                          },
                         ),
-                    ];
-                  },
-                  body: IndexedStack(
-                    index: _currentIndex,
-                    children: const [
-                      HomeScreen(),
-                      SearchScreen(),
-                      LibraryScreen(),
-                      AboutScreen(),
-                    ],
-                  ),
-                ),
-              ],
-            );
-          },
+                        IconButton(
+                          icon: const Icon(
+                            Icons.search_rounded,
+                            color: Colors.white,
+                          ),
+                          tooltip: 'Search',
+                          onPressed: () => _selectTab(1),
+                        ),
+                        IconButton(
+                          icon: const Icon(
+                            Icons.settings_outlined,
+                            color: Colors.white70,
+                          ),
+                          tooltip: 'Settings',
+                          onPressed: () => showSettingsSheet(context),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                    ),
+                ];
+              },
+              body: IndexedStack(
+                index: _currentIndex,
+                children: [
+                  const HomeScreen(),
+                  SearchScreen(focusNode: _searchFocus),
+                  const LibraryScreen(),
+                  const AboutScreen(),
+                ],
+              ),
+            ),
+          ],
         ),
         bottomNavigationBar: Column(
           mainAxisSize: MainAxisSize.min,
@@ -422,16 +476,7 @@ class _MainLayoutState extends State<MainLayout> {
                   elevation: 0,
                   type: BottomNavigationBarType.fixed,
                   currentIndex: _currentIndex,
-                  onTap: (index) {
-                    if (index == 0 && _currentIndex != 0) {
-                      context.read<HomeBloc>().add(
-                            const HomeSoftRefreshRequested(),
-                          );
-                    }
-                    setState(() {
-                      _currentIndex = index;
-                    });
-                  },
+                  onTap: _selectTab,
                   items: const [
                     BottomNavigationBarItem(
                       icon: Icon(Icons.home_outlined),

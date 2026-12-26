@@ -37,10 +37,10 @@ _thread_local = threading.local()
 _shared_stream_cache = StreamCache()
 
 
-def _get_catalog() -> CatalogSource:
+def _get_catalog(*, interactive: bool = False) -> CatalogSource:
     cat = getattr(_thread_local, "catalog", None)
     if cat is None:
-        cat = CatalogSource()
+        cat = CatalogSource(interactive=interactive)
         _thread_local.catalog = cat
     return cat
 
@@ -51,6 +51,21 @@ def _get_stream_resolver() -> StreamResolver:
         resolver = StreamResolver(cache=_shared_stream_cache)
         _thread_local.stream_resolver = resolver
     return resolver
+
+
+def warmup(client: str = "both") -> bool:
+    """Pre-warm thread-local YTMusic and yt-dlp clients during app startup."""
+    try:
+        if client == "catalog":
+            _get_catalog(interactive=True).warmup()
+        elif client == "both":
+            _get_catalog()
+        if client in ("stream", "both"):
+            _get_stream_resolver().warmup()
+        return True
+    except Exception as exc:
+        log.debug("warmup failed: %s", exc)
+        return False
 
 
 def _song_to_dict(song: Song) -> Dict[str, str]:
@@ -68,16 +83,16 @@ def search(query: str, filter_type: Optional[str] = None) -> List[Dict[str, str]
     """Search catalog and return list of song dicts."""
     if not query or not query.strip():
         return []
-    try:
-        cat = _get_catalog()
-        f = filter_type.strip().lower() if filter_type and filter_type.strip() else None
-        if f == "all":
-            f = None
-        results = cat.search(query.strip(), filter_type=f)
-        return [_song_to_dict(s) for s in results if s and s.video_id]
-    except Exception as exc:
-        log.error("search failed for %r: %s", query, exc)
-        return []
+    # Propagate transport errors through the channel. Empty results and an
+    # unavailable catalogue need different handling (and cache lifetimes).
+    f = (filter_type or "").strip().lower()
+    results = _get_catalog().search(query.strip(), filter_type=None if f in ("", "all") else f)
+    return [_song_to_dict(s) for s in results if s and s.video_id]
+
+
+def search_json(query: str, filter_type: Optional[str] = None) -> str:
+    """Fast JSON-serialized search for Kotlin/Dart bridge."""
+    return json.dumps(search(query, filter_type=filter_type), ensure_ascii=False, separators=(",", ":"))
 
 
 def similar(seed_id: str) -> List[Dict[str, str]]:
@@ -93,6 +108,11 @@ def similar(seed_id: str) -> List[Dict[str, str]]:
         return []
 
 
+def similar_json(seed_id: str) -> str:
+    """Fast JSON-serialized similar tracks for Kotlin/Dart bridge."""
+    return json.dumps(similar(seed_id))
+
+
 def top_artists() -> List[Dict[str, str]]:
     """Fetch top artists to help with cold-start onboarding."""
     try:
@@ -104,6 +124,11 @@ def top_artists() -> List[Dict[str, str]]:
         return []
 
 
+def top_artists_json() -> str:
+    """Fast JSON-serialized top artists for Kotlin/Dart bridge."""
+    return json.dumps(top_artists())
+
+
 def get_stream_url(video_id: str, force_refresh: bool = False) -> Dict[str, str]:
     """Resolve direct audio streaming URL using yt-dlp."""
     if not video_id or not video_id.strip():
@@ -113,17 +138,18 @@ def get_stream_url(video_id: str, force_refresh: bool = False) -> Dict[str, str]
         resolver = _get_stream_resolver()
         if force_refresh:
             resolver.cache.invalidate(clean_id)
-        url, err, _ = resolver.resolve(clean_id)
+        url, err, permanent = resolver.resolve(clean_id)
         if url:
             return {"url": url, "format": "audio/mp4", "error": ""}
-        return {"url": "", "format": "", "error": err or "Failed to resolve stream"}
+        return {"url": "", "format": "", "error": err or "Failed to resolve stream",
+                "permanent": "true" if permanent else "false"}
     except Exception as exc:
         log.error("get_stream_url failed for %r: %s", video_id, exc)
         return {"url": "", "format": "", "error": str(exc)}
 
 
 def get_home(recent_ids_str: str = "", *args: Any, **kwargs: Any) -> str:
-    """Fetch YTMusic home feed sections plus optional seed-related tracks."""
+    """Fetch YTMusic home feed sections."""
     try:
         cat = _get_catalog()
         sections_raw = cat.home(limit=10)
@@ -148,18 +174,6 @@ def get_home(recent_ids_str: str = "", *args: Any, **kwargs: Any) -> str:
                     })
             if tracks:
                 out_sections.append({"title": title, "tracks": tracks})
-
-        recent_ids = [r.strip() for r in (recent_ids_str or "").split(",") if r.strip()]
-        if recent_ids:
-            try:
-                related = cat.song_related(recent_ids[0], limit=16)
-                if related:
-                    out_sections.append({
-                        "title": "Inspired by your recent listens",
-                        "tracks": [_song_to_dict(s) for s in related if s and s.video_id],
-                    })
-            except Exception:
-                pass
 
         # Fallback if home feed returns empty sections
         if not out_sections:
@@ -277,6 +291,11 @@ def related_tracks(video_id: str, limit: int = 24) -> List[Dict[str, str]]:
         return []
 
 
+def related_tracks_json(video_id: str, limit: int = 24) -> str:
+    """Fast JSON-serialized related tracks for Kotlin/Dart bridge."""
+    return json.dumps(related_tracks(video_id, limit=limit))
+
+
 def mood_mix(mood: str, limit: int = 24) -> List[Dict[str, str]]:
     """Fetch curated YouTube Music mood playlist tracks."""
     if not mood or not mood.strip():
@@ -288,4 +307,9 @@ def mood_mix(mood: str, limit: int = 24) -> List[Dict[str, str]]:
     except Exception as exc:
         log.error("mood_mix failed for %r: %s", mood, exc)
         return []
+
+
+def mood_mix_json(mood: str, limit: int = 24) -> str:
+    """Fast JSON-serialized mood mix for Kotlin/Dart bridge."""
+    return json.dumps(mood_mix(mood, limit=limit))
 

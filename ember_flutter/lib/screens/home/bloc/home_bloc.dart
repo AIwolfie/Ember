@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -11,6 +12,9 @@ import 'package:ember_flutter/screens/home/bloc/home_event.dart';
 import 'package:ember_flutter/screens/home/bloc/home_state.dart';
 
 class HomeBloc extends Bloc<HomeEvent, HomeState> {
+  static const String _builtHomeCacheKey = 'cache_built_home_v2';
+  static const int _builtHomeFreshTtlMs = 45 * 60 * 1000; // 45 minutes
+
   List<Map<String, dynamic>>? _cachedBaseSections;
   List<Map<String, dynamic>>? _cachedRemoteSections;
   bool _isColdStart = false;
@@ -29,14 +33,16 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
   ) async {
     if (_isSoftRefreshing) return;
     final current = state;
-    if (current is! HomeLoaded || current.activeMood != null) return;
+    if (current is! HomeLoaded || current.activeMood != null || current.isRefreshing) return;
     final recommender = RecommenderService.instance;
     if (recommender.tasteVersion == _lastTasteVersion) return;
 
     _isSoftRefreshing = true;
     final gen = _requestGeneration;
     try {
-      final baseRemote = _cachedRemoteSections ?? const <Map<String, dynamic>>[];
+      final baseRemote = _cachedRemoteSections ??
+          (await PythonService.getHome()).data ?? const <Map<String, dynamic>>[];
+      if (gen != _requestGeneration) return;
       final built = await _buildPersonalizedHomeSections(
         remoteSections: baseRemote,
         gen: gen,
@@ -44,11 +50,52 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
       if (gen != _requestGeneration || built == null) return;
       _cachedBaseSections = built;
       _lastTasteVersion = recommender.tasteVersion;
+      _saveBuiltHomeCache(built);
       emit(HomeLoaded(built, activeMood: null, isColdStart: _isColdStart));
     } catch (_) {
       // Non-fatal soft refresh failure keeps existing feed intact
     } finally {
       _isSoftRefreshing = false;
+    }
+  }
+
+  void _saveBuiltHomeCache(List<Map<String, dynamic>> sections) {
+    unawaited(
+      DatabaseService.instance.setCache(
+        _builtHomeCacheKey,
+        jsonEncode({
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+          'isColdStart': _isColdStart,
+          'sections': sections,
+        }),
+      ),
+    );
+  }
+
+  Future<({List<Map<String, dynamic>> sections, bool isColdStart, bool isStale})?>
+      _readBuiltHomeCache() async {
+    try {
+      final raw = await DatabaseService.instance.getCache(_builtHomeCacheKey);
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+      final rawSections = decoded['sections'];
+      if (rawSections is! List || rawSections.isEmpty) return null;
+      final ts = (decoded['timestamp'] as num?)?.toInt() ?? 0;
+      final isStale =
+          (DateTime.now().millisecondsSinceEpoch - ts) > _builtHomeFreshTtlMs;
+      final sections = rawSections
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      if (sections.isEmpty) return null;
+      return (
+        sections: sections,
+        isColdStart: decoded['isColdStart'] == true,
+        isStale: isStale,
+      );
+    } catch (_) {
+      return null;
     }
   }
 
@@ -68,15 +115,42 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
     if (!isPullToRefreshOnSameTab) {
       if (event.mood != null) {
         emit(HomeAILoading(event.mood!));
+      } else if (previousState is! HomeLoaded && !event.forceRefresh) {
+        // Instant paint from disk cache on cold start (0ms skeleton skip!)
+        final diskCached = await _readBuiltHomeCache();
+        if (gen != _requestGeneration) return;
+        if (diskCached != null) {
+          _cachedBaseSections = diskCached.sections;
+          _isColdStart = diskCached.isColdStart;
+          emit(
+            HomeLoaded(
+              diskCached.sections,
+              activeMood: null,
+              isColdStart: diskCached.isColdStart,
+            ),
+          );
+          if (!diskCached.isStale) {
+            _lastTasteVersion = RecommenderService.instance.tasteVersion;
+            unawaited(RecommenderService.instance.initializeAffinities());
+            if (event.completer != null && !event.completer!.isCompleted) {
+              event.completer!.complete();
+            }
+            return;
+          }
+          // Stale disk cache: keep UI rendered and silently refresh in background
+        } else {
+          emit(HomeLoading());
+        }
       } else if (previousState is! HomeLoaded || event.forceRefresh) {
         emit(HomeLoading());
       }
-    } else if (previousLoaded.refreshError != null) {
+    } else {
       emit(
         HomeLoaded(
           previousLoaded.sections,
           activeMood: previousLoaded.activeMood,
           isColdStart: previousLoaded.isColdStart,
+          isRefreshing: true,
           refreshError: null,
         ),
       );
@@ -84,6 +158,9 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
 
     try {
       final recommender = RecommenderService.instance;
+      if (event.forceRefresh) {
+        PythonService.clearFeedCaches();
+      }
       if (event.forceRefresh || _lastTasteVersion < 0) {
         await recommender.initializeAffinities();
       }
@@ -115,7 +192,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
             'layout': 'quick_picks',
             'tracks': aiResult.discoverySongs.take(16).toList(),
           });
-        } else {
+        } else if (aiResult.discoverySongs.isEmpty) {
           final result =
               await PythonService.search('$mood hits', filterType: 'songs');
           if (gen != _requestGeneration) return;
@@ -162,6 +239,8 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
       } else {
         if (!event.forceRefresh &&
             _cachedBaseSections != null &&
+            state is HomeLoaded &&
+            (state as HomeLoaded).activeMood != null &&
             recommender.tasteVersion == _lastTasteVersion) {
           emit(
             HomeLoaded(
@@ -177,29 +256,61 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
           _cachedRemoteSections = null;
         }
 
-        final smartSeeds = await recommender.selectSmartSeeds(maxSeeds: 4);
-        final favorites = await DatabaseService.instance.getFavorites();
+        final metaResults = await Future.wait<dynamic>([
+          recommender.selectSmartSeeds(maxSeeds: 4),
+          DatabaseService.instance.getFavorites(),
+        ]);
+        if (gen != _requestGeneration) return;
+        final smartSeeds = metaResults[0] as List<String>;
+        final favorites = metaResults[1] as List<Map<String, String>>;
         _isColdStart = smartSeeds.isEmpty &&
             favorites.isEmpty &&
             recommender.getTopArtistNames(limit: 1).isEmpty;
 
-        final result = await PythonService.getHome(
-          forceRefresh: event.forceRefresh,
-          recentIds: smartSeeds,
-        );
+        // Paint available shelves while the remaining network work completes.
+        // Do not replace an existing feed with a partial refresh.
+        final allowPreview = state is! HomeLoaded;
+        void preview(List<Map<String, dynamic>> shelves) {
+          if (!allowPreview || shelves.isEmpty || gen != _requestGeneration || emit.isDone) {
+            return;
+          }
+          emit(HomeLoaded(shelves, isColdStart: _isColdStart, isRefreshing: true));
+        }
+
+        final waveResults = await Future.wait<dynamic>([
+          PythonService.getHome(
+            forceRefresh: event.forceRefresh,
+            recentIds: smartSeeds,
+          ).then((result) {
+            if (state is! HomeLoaded && result.data != null) {
+              preview(_mergeRemoteIntoPersonalized(
+                personalized: [], remoteSections: result.data!,
+              ));
+            }
+            return result;
+          }),
+          _buildPersonalizedHomeSections(
+            remoteSections: const [],
+            gen: gen,
+            preselectedSeeds: smartSeeds,
+            onPreview: preview,
+            skipRemoteMerge: true,
+          ),
+        ]);
         if (gen != _requestGeneration) return;
+
+        final result = waveResults[0] as Result<List<Map<String, dynamic>>>;
+        final personalBase = waveResults[1] as List<Map<String, dynamic>>?;
 
         switch (result) {
           case Success():
             final remoteSections = List<Map<String, dynamic>>.from(result.data);
             _cachedRemoteSections = remoteSections;
 
-            final sections = await _buildPersonalizedHomeSections(
+            final sections = _mergeRemoteIntoPersonalized(
+              personalized: List<Map<String, dynamic>>.from(personalBase ?? []),
               remoteSections: remoteSections,
-              gen: gen,
-              preselectedSeeds: smartSeeds,
             );
-            if (gen != _requestGeneration || sections == null) return;
 
             if (sections.isEmpty) {
               if (isPullToRefreshOnSameTab) {
@@ -218,6 +329,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
             } else {
               _cachedBaseSections = sections;
               _lastTasteVersion = recommender.tasteVersion;
+              _saveBuiltHomeCache(sections);
               emit(
                 HomeLoaded(
                   sections,
@@ -236,27 +348,21 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
                   refreshError: result.message,
                 ),
               );
-            } else {
-              // Offline fallback using local personalized shelves if available
-              final localSections = await _buildPersonalizedHomeSections(
-                remoteSections: const [],
-                gen: gen,
-                preselectedSeeds: smartSeeds,
+            } else if (personalBase != null && personalBase.isNotEmpty) {
+              _cachedBaseSections = personalBase;
+              _lastTasteVersion = recommender.tasteVersion;
+              emit(
+                HomeLoaded(
+                  personalBase,
+                  activeMood: null,
+                  isColdStart: _isColdStart,
+                ),
               );
-              if (gen != _requestGeneration) return;
-              if (localSections != null && localSections.isNotEmpty) {
-                _cachedBaseSections = localSections;
-                _lastTasteVersion = recommender.tasteVersion;
-                emit(
-                  HomeLoaded(
-                    localSections,
-                    activeMood: null,
-                    isColdStart: _isColdStart,
-                  ),
-                );
-              } else {
-                emit(HomeError(result.message));
-              }
+            } else if (state is HomeLoaded) {
+              final visible = state as HomeLoaded;
+              emit(HomeLoaded(visible.sections, isColdStart: visible.isColdStart));
+            } else {
+              emit(HomeError(result.message));
             }
         }
       }
@@ -271,7 +377,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
             refreshError: 'Refresh failed. Check your connection.',
           ),
         );
-      } else {
+      } else if (state is! HomeLoaded) {
         emit(HomeError(e.toString()));
       }
     } finally {
@@ -281,103 +387,15 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
     }
   }
 
-  Future<List<Map<String, dynamic>>?> _buildPersonalizedHomeSections({
-    required List<Map<String, dynamic>> remoteSections,
-    required int gen,
-    List<String>? preselectedSeeds,
-  }) async {
-    final recommender = RecommenderService.instance;
-    final db = DatabaseService.instance;
-    final recentPlays = await db.getPlayHistory();
-    final smartSeeds =
-        preselectedSeeds ?? await recommender.selectSmartSeeds(maxSeeds: 4);
-    if (gen != _requestGeneration) return null;
-
-    final Set<String> shownIds = {};
-    final List<Map<String, dynamic>> personalized = [];
-
-    // 1. Listen Again (2-row compact YTMusic grid of favorites + replayed hits)
-    try {
-      final listenAgain = await recommender.getListenAgainTracks(limit: 16);
-      if (gen != _requestGeneration) return null;
-      if (listenAgain.isNotEmpty) {
-        for (final t in listenAgain) {
-          final id = t['videoId'] ?? '';
-          if (id.isNotEmpty) shownIds.add(id);
-        }
-        personalized.add({
-          'title': 'Listen again',
-          'eyebrow': 'YOUR FAVORITES & REPLAYS',
-          'layout': 'listen_again',
-          'tracks': listenAgain,
-        });
-      }
-    } catch (_) {}
-
-    // 2. Quick Picks (4-row swipeable radio starter from diverse smart seeds)
-    List<Map<String, String>> recs = [];
-    try {
-      final seedIds = smartSeeds.isNotEmpty ? smartSeeds : ['default'];
-      final String? latestArtist =
-          recentPlays.isNotEmpty ? recentPlays.first['artist'] : null;
-      recs = await recommender.getRecommendations(
-        seedIds,
-        currentArtist: latestArtist,
-        limit: 24,
-        forHome: true,
-      );
-      if (gen != _requestGeneration) return null;
-
-      final quickPicks = recs
-          .where((t) => !shownIds.contains(t['videoId'] ?? ''))
-          .take(16)
-          .toList();
-      final finalPicks =
-          quickPicks.length >= 8 ? quickPicks : recs.take(16).toList();
-      if (finalPicks.isNotEmpty) {
-        for (final t in finalPicks) {
-          final id = t['videoId'] ?? '';
-          if (id.isNotEmpty) shownIds.add(id);
-        }
-        personalized.add({
-          'title': 'Quick picks',
-          'eyebrow': 'START RADIO FROM A SONG',
-          'layout': 'quick_picks',
-          'tracks': finalPicks,
-        });
-      }
-    } catch (_) {}
-
-    // 3. Mixed for You (YTMusic-style horizontal Mix cards from taste clusters)
-    try {
-      final mixShelves = await recommender.getDailyMixShelves(
-        excludeIds: shownIds,
-        maxMixes: 3,
-      );
-      if (gen != _requestGeneration) return null;
-      if (mixShelves.isNotEmpty) {
-        for (final mix in mixShelves) {
-          final tracks = (mix['tracks'] as List<Map<String, String>>?) ?? [];
-          for (final t in tracks) {
-            final id = t['videoId'] ?? '';
-            if (id.isNotEmpty) shownIds.add(id);
-          }
-        }
-        personalized.add({
-          'title': 'Mixed for you',
-          'eyebrow': 'TAILORED PLAYLISTS',
-          'layout': 'mix_carousel',
-          'mixes': mixShelves,
-          'tracks': const <Map<String, String>>[],
-        });
-      }
-    } catch (_) {}
-
-    // 4. Your Top Artists (circular artist cards, SQLite 7d cache)
+  Future<List<Map<String, dynamic>>> _fetchTopArtists(
+    RecommenderService recommender,
+    DatabaseService db,
+    List<Map<String, String>> fallbackRecs,
+  ) async {
     try {
       final List<String> topArtistNames = recommender.getTopArtistNames(limit: 6);
-      if (topArtistNames.length < 4 && recs.isNotEmpty) {
-        for (final rec in recs) {
+      if (topArtistNames.length < 4 && fallbackRecs.isNotEmpty) {
+        for (final rec in fallbackRecs) {
           for (final name in RecommenderService.splitArtists(rec['artist'])) {
             if (!topArtistNames
                 .any((a) => a.toLowerCase() == name.toLowerCase())) {
@@ -388,73 +406,203 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
           if (topArtistNames.length >= 6) break;
         }
       }
+      if (topArtistNames.isEmpty) return const [];
 
-      if (topArtistNames.isNotEmpty) {
-        final validArtists = <Map<String, dynamic>>[];
-        final nowMs = DateTime.now().millisecondsSinceEpoch;
-        final missingNames = <String>[];
+      final names = topArtistNames.take(6).toList();
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final cachedEntries = await Future.wait(
+        names.map((n) => db.getCache('artist_card_${n.toLowerCase()}')),
+      );
 
-        for (final name in topArtistNames.take(6)) {
-          final cacheKey = 'artist_card_${name.toLowerCase()}';
-          final cachedStr = await db.getCache(cacheKey);
-          bool hit = false;
-          if (cachedStr != null) {
-            try {
-              final decoded = jsonDecode(cachedStr) as Map<String, dynamic>;
-              final ts = (decoded['timestamp'] as int?) ?? 0;
-              if (nowMs - ts < 604800000 && decoded['data'] is Map) {
-                validArtists
-                    .add(Map<String, dynamic>.from(decoded['data'] as Map));
-                hit = true;
-              }
-            } catch (_) {}
-          }
-          if (!hit) missingNames.add(name);
+      final validArtists = <Map<String, dynamic>>[];
+      final missingNames = <String>[];
+
+      for (int i = 0; i < names.length; i++) {
+        final cachedStr = cachedEntries[i];
+        bool hit = false;
+        if (cachedStr != null) {
+          try {
+            final decoded = jsonDecode(cachedStr) as Map<String, dynamic>;
+            final ts = (decoded['timestamp'] as int?) ?? 0;
+            if (nowMs - ts < 604800000 && decoded['data'] is Map) {
+              validArtists
+                  .add(Map<String, dynamic>.from(decoded['data'] as Map));
+              hit = true;
+            }
+          } catch (_) {}
         }
+        if (!hit) missingNames.add(names[i]);
+      }
 
-        if (missingNames.isNotEmpty) {
-          final artistResults = await Future.wait(
-            missingNames.map(
-              (n) => PythonService.search(n, filterType: 'artists'),
-            ),
-          );
-          if (gen != _requestGeneration) return null;
-          for (int i = 0; i < missingNames.length; i++) {
-            final res = artistResults[i];
-            if (res is Success<List<Map<String, String>>> &&
-                res.data.isNotEmpty) {
-              final artistData = Map<String, dynamic>.from(res.data.first);
-              artistData['type'] = 'artist';
-              validArtists.add(artistData);
-              await db.setCache(
+      if (missingNames.isNotEmpty) {
+        final artistResults = await Future.wait(
+          missingNames.map(
+            (n) => PythonService.search(n, filterType: 'artists'),
+          ),
+        );
+        for (int i = 0; i < missingNames.length; i++) {
+          final res = artistResults[i];
+          if (res is Success<List<Map<String, String>>> &&
+              res.data.isNotEmpty) {
+            final artistData = Map<String, dynamic>.from(res.data.first);
+            artistData['type'] = 'artist';
+            validArtists.add(artistData);
+            unawaited(
+              db.setCache(
                 'artist_card_${missingNames[i].toLowerCase()}',
                 jsonEncode({'timestamp': nowMs, 'data': artistData}),
-              );
-            }
+              ),
+            );
           }
         }
-
-        if (validArtists.isNotEmpty) {
-          personalized.add({
-            'title': 'Your favorite artists',
-            'eyebrow': 'BASED ON YOUR LISTENS',
-            'layout': 'artists',
-            'type': 'artists',
-            'tracks': validArtists,
-          });
-        }
       }
-    } catch (_) {}
+      return validArtists;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<List<Map<String, dynamic>>?> _buildPersonalizedHomeSections({
+    required List<Map<String, dynamic>> remoteSections,
+    required int gen,
+    List<String>? preselectedSeeds,
+    void Function(List<Map<String, dynamic>>)? onPreview,
+    bool skipRemoteMerge = false,
+  }) async {
+    final recommender = RecommenderService.instance;
+    final db = DatabaseService.instance;
+    final localMeta = await Future.wait<dynamic>([
+      db.getPlayHistory(),
+      if (preselectedSeeds == null) recommender.selectSmartSeeds(maxSeeds: 4),
+    ]);
+    if (gen != _requestGeneration) return null;
+
+    final recentPlays = localMeta[0] as List<Map<String, String>>;
+    final smartSeeds =
+        preselectedSeeds ?? (localMeta[1] as List<String>);
+    final seedIds = smartSeeds.isNotEmpty ? smartSeeds : ['default'];
+    final String? latestArtist =
+        recentPlays.isNotEmpty ? recentPlays.first['artist'] : null;
+
+    final listenFuture = recommender.getListenAgainTracks(limit: 16)
+        .catchError((_) => <Map<String, String>>[]);
+    final recsFuture = recommender.getRecommendations(
+      seedIds,
+      currentArtist: latestArtist,
+      limit: 28,
+      forHome: true,
+    ).catchError((_) => <Map<String, String>>[]);
+    final mixesFuture = recommender.getDailyMixShelves(maxMixes: 3)
+        .catchError((_) => <Map<String, dynamic>>[]);
+    final inspiredFuture = recommender.getInspiredByShelf(limit: 16).catchError((_) => null);
+    final forgottenFuture = recommender.getForgottenFavoritesTracks(limit: 12)
+        .catchError((_) => <Map<String, String>>[]);
+    final artistsFuture = recommender.getTopArtistNames(limit: 4).length >= 4
+        ? _fetchTopArtists(recommender, db, const [])
+        : recsFuture.then((tracks) => _fetchTopArtists(recommender, db, tracks));
+
+    final listenAgain = await listenFuture;
+    if (gen != _requestGeneration) return null;
+
+    final Set<String> shownIds = {};
+    final List<Map<String, dynamic>> personalized = [];
+
+    // 1. Listen Again
+    if (listenAgain.isNotEmpty) {
+      for (final t in listenAgain) {
+        final id = t['videoId'] ?? '';
+        if (id.isNotEmpty) shownIds.add(id);
+      }
+      personalized.add({
+        'title': 'Listen again',
+        'eyebrow': 'YOUR FAVORITES & REPLAYS',
+        'layout': 'listen_again',
+        'tracks': listenAgain,
+      });
+    }
+
+    if (personalized.isNotEmpty) onPreview?.call([...personalized]);
+    final recs = await recsFuture;
+    if (gen != _requestGeneration) return null;
+    // 2. Quick Picks
+    if (recs.isNotEmpty) {
+      final quickPicks = recs
+          .where((t) => !shownIds.contains(t['videoId'] ?? ''))
+          .take(16)
+          .toList();
+      if (quickPicks.isNotEmpty) {
+        for (final t in quickPicks) {
+          final id = t['videoId'] ?? '';
+          if (id.isNotEmpty) shownIds.add(id);
+        }
+        personalized.add({
+          'title': 'Quick picks',
+          'eyebrow': 'START RADIO FROM A SONG',
+          'layout': 'quick_picks',
+          'tracks': quickPicks,
+        });
+      }
+    }
+
+    if (personalized.length > (listenAgain.isEmpty ? 0 : 1)) {
+      onPreview?.call([...personalized]);
+    }
+
+    final rawMixShelves = await mixesFuture;
+    final inspired = await inspiredFuture;
+    final rawForgotten = await forgottenFuture;
+    final validArtists = await artistsFuture;
+    if (gen != _requestGeneration) return null;
+
+    // 3. Mixed for You (deduplicated against shownIds)
+    if (rawMixShelves.isNotEmpty) {
+      final dedupedMixes = <Map<String, dynamic>>[];
+      for (final mix in rawMixShelves) {
+        final rawTracks = (mix['tracks'] as List<Map<String, String>>?) ?? [];
+        final tracks = rawTracks
+            .where((t) => !shownIds.contains(t['videoId'] ?? ''))
+            .take(12)
+            .toList();
+        if (tracks.length < 4) continue;
+        for (final t in tracks) {
+          final id = t['videoId'] ?? '';
+          if (id.isNotEmpty) shownIds.add(id);
+        }
+        dedupedMixes.add({
+          ...mix,
+          'tracks': tracks,
+        });
+      }
+      if (dedupedMixes.isNotEmpty) {
+        personalized.add({
+          'title': 'Mixed for you',
+          'eyebrow': 'TAILORED PLAYLISTS',
+          'layout': 'mix_carousel',
+          'mixes': dedupedMixes,
+          'tracks': const <Map<String, String>>[],
+        });
+      }
+    }
+
+    // 4. Your Favorite Artists
+    if (validArtists.isNotEmpty) {
+      personalized.add({
+        'title': 'Your favorite artists',
+        'eyebrow': 'BASED ON YOUR LISTENS',
+        'layout': 'artists',
+        'type': 'artists',
+        'tracks': validArtists,
+      });
+    }
 
     // 5. Inspired by <Recent Enjoyed Artist>
-    try {
-      final inspired = await recommender.getInspiredByShelf(
-        excludeIds: shownIds,
-        limit: 12,
-      );
-      if (gen != _requestGeneration) return null;
-      if (inspired != null) {
-        final tracks = (inspired['tracks'] as List<Map<String, String>>?) ?? [];
+    if (inspired != null) {
+      final rawTracks = (inspired['tracks'] as List<Map<String, String>>?) ?? [];
+      final tracks = rawTracks
+          .where((t) => !shownIds.contains(t['videoId'] ?? ''))
+          .take(12)
+          .toList();
+      if (tracks.length >= 4) {
         for (final t in tracks) {
           final id = t['videoId'] ?? '';
           if (id.isNotEmpty) shownIds.add(id);
@@ -466,36 +614,75 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
           'tracks': tracks,
         });
       }
-    } catch (_) {}
+    }
 
     // 6. Forgotten Favorites
-    try {
-      final forgotten = await recommender.getForgottenFavoritesTracks(
-        excludeIds: shownIds,
-        limit: 12,
-      );
-      if (gen != _requestGeneration) return null;
-      if (forgotten.length >= 4) {
-        for (final t in forgotten) {
-          final id = t['videoId'] ?? '';
-          if (id.isNotEmpty) shownIds.add(id);
-        }
-        personalized.add({
-          'title': 'Forgotten favorites',
-          'eyebrow': 'REDISCOVER YOUR LIBRARY',
-          'layout': 'carousel',
-          'tracks': forgotten,
-        });
+    final forgotten = rawForgotten
+        .where((t) => !shownIds.contains(t['videoId'] ?? ''))
+        .take(12)
+        .toList();
+    if (forgotten.length >= 4) {
+      for (final t in forgotten) {
+        final id = t['videoId'] ?? '';
+        if (id.isNotEmpty) shownIds.add(id);
       }
-    } catch (_) {}
+      personalized.add({
+        'title': 'Forgotten favorites',
+        'eyebrow': 'REDISCOVER YOUR LIBRARY',
+        'layout': 'carousel',
+        'tracks': forgotten,
+      });
+    }
 
-    // 7. Curated Global / Charts / New Releases from YTMusic (deduped & filtered)
-    final suppressed = await db.getSuppressedVideoIds();
+    if (skipRemoteMerge) {
+      return personalized;
+    }
+
+    return _mergeRemoteIntoPersonalized(
+      personalized: personalized,
+      remoteSections: remoteSections,
+      prePopulatedShownIds: shownIds,
+    );
+  }
+
+  List<Map<String, dynamic>> _mergeRemoteIntoPersonalized({
+    required List<Map<String, dynamic>> personalized,
+    required List<Map<String, dynamic>> remoteSections,
+    Set<String>? prePopulatedShownIds,
+  }) {
+    final recommender = RecommenderService.instance;
+    final suppressed = recommender.suppressedIds;
+    final shownIds = prePopulatedShownIds ?? <String>{};
+    if (prePopulatedShownIds == null) {
+      for (final sec in personalized) {
+        final tracks = sec['tracks'] as List<dynamic>? ?? const [];
+        for (final t in tracks) {
+          if (t is Map) {
+            final id = t['videoId']?.toString() ?? '';
+            if (id.isNotEmpty) shownIds.add(id);
+          }
+        }
+        final mixes = sec['mixes'] as List<dynamic>? ?? const [];
+        for (final m in mixes) {
+          if (m is Map) {
+            final mTracks = m['tracks'] as List<dynamic>? ?? const [];
+            for (final t in mTracks) {
+              if (t is Map) {
+                final id = t['videoId']?.toString() ?? '';
+                if (id.isNotEmpty) shownIds.add(id);
+              }
+            }
+          }
+        }
+      }
+    }
+
     for (final rawSec in remoteSections) {
       final title = (rawSec['title']?.toString() ?? '').trim();
       final lowerTitle = title.toLowerCase();
       if (title.isEmpty ||
-          lowerTitle.contains('quick picks') ||
+          (lowerTitle.contains('quick picks') &&
+              personalized.any((s) => s['layout'] == 'quick_picks')) ||
           lowerTitle.contains('listen again') ||
           lowerTitle.contains('inspired by your recent')) {
         continue;
@@ -503,6 +690,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
 
       final rawTracks = (rawSec['tracks'] as List<dynamic>?) ?? const [];
       final cleanedTracks = <Map<String, String>>[];
+      final sectionIds = <String>{};
       for (final item in rawTracks) {
         if (item is! Map) continue;
         final mapped = item.map(
@@ -511,13 +699,16 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
         final vId = mapped['videoId'] ?? '';
         if (vId.isEmpty || suppressed.contains(vId)) continue;
         if (recommender.isArtistMuted(mapped['artist'] ?? '')) continue;
-        // Skip tracks already placed in top personalized shelves if it's a song shelf
         final itemType = mapped['type'] ?? 'song';
-        if (itemType == 'song' && shownIds.contains(vId)) continue;
+        if ((itemType == 'song' || itemType == 'video') &&
+            (shownIds.contains(vId) || !sectionIds.add(vId))) {
+          continue;
+        }
         cleanedTracks.add(mapped);
       }
 
-      if (cleanedTracks.length >= 3) {
+      if (cleanedTracks.length >= 3 || (personalized.isEmpty && cleanedTracks.isNotEmpty)) {
+        shownIds.addAll(cleanedTracks.map((t) => t['videoId']!));
         personalized.add({
           'title': title,
           'layout': 'carousel',

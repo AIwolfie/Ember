@@ -399,6 +399,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           width: 110,
           margin: const EdgeInsets.only(right: 14),
           child: InkWell(
+            onTapDown: (_) => context.read<AudioBloc>().prepareTrack(track),
             onTap: () {
               HapticFeedback.selectionClick();
               context.read<AudioBloc>().add(

@@ -61,7 +61,7 @@ class SearchJob(CancellableJob):
         if self.is_cancelled:
             return
         try:
-            results = self.catalog.search(self.query, self.limit)
+            results = self.catalog.search(self.query, filter_type="songs", limit=self.limit)
             if self.is_cancelled:
                 return
             self.signals.done.emit(self.query, results)

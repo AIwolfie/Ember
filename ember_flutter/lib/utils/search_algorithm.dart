@@ -1,111 +1,103 @@
 import 'dart:math' as math;
 
 class SearchAlgorithm {
-  /// Optimizes raw search results by handling heuristics and edge cases.
-  /// Modifies and prioritizes items based on exact match metrics.
+  static final _spaces = RegExp(r'\s+');
+  static String _normalize(String? text) {
+    final value = (text ?? '').trim().toLowerCase();
+    if (value.contains('  ') || value.contains('\t') || value.contains('\n')) {
+      return value.replaceAll(_spaces, ' ');
+    }
+    return value;
+  }
+
+  static List<Map<String, String>> localMatches(
+    Iterable<Map<String, String>> library,
+    String query, {
+    String? filterType,
+  }) =>
+      SearchIndex(library).matches(query, filterType: filterType);
+
   static List<Map<String, String>> optimizeResults(
     List<Map<String, String>> rawItems,
     String query,
   ) {
-    if (rawItems.isEmpty) return rawItems;
+    final ids = <String>{};
+    final items = rawItems.where((track) {
+      final id = track['videoId'] ?? '';
+      return id.isEmpty || ids.add(id);
+    }).toList();
+    final q = _normalize(query);
+    if (items.isEmpty || q.isEmpty) return items;
 
-    // Create a new list to avoid mutating the original
-    final items = List<Map<String, String>>.from(rawItems);
-    final queryLower = query.trim().toLowerCase();
-
-    // Find precise match for title, or closest match using Levenshtein distance
-    int bestMatchIndex = -1;
-    int minDistance = 999999;
-
-    for (int i = 0; i < items.length; i++) {
-      final track = items[i];
-      final type = track['type'];
-      if (type == null ||
-          type == 'song' ||
-          type == 'video' ||
-          type == 'album' ||
-          type == 'artist' ||
-          type == 'playlist') {
-        final titleLower = (track['title'] ?? '').toLowerCase();
-
-        // Exact match takes immediate precedence
-        if (titleLower == queryLower) {
-          bestMatchIndex = i;
-          minDistance = 0;
+    final titles = items.map((track) => _normalize(track['title'])).toList();
+    var best = titles.indexOf(q);
+    if (best < 0) {
+      for (var i = 0; i < items.length; i++) {
+        if (titles[i].length + 2 > q.length) continue;
+        final artist = _normalize(items[i]['artist']);
+        if (artist.isNotEmpty &&
+            (q == '${titles[i]} $artist' || q == '$artist ${titles[i]}')) {
+          best = i;
           break;
         }
-
-        // Calculate Levenshtein distance for fuzzy matching
-        final distance = _levenshtein(titleLower, queryLower);
-        if (distance < minDistance) {
-          minDistance = distance;
-          bestMatchIndex = i;
+      }
+    }
+    // Keep short queries in catalogue order. Bound fuzzy work on pasted text.
+    if (best < 0 && q.length >= 4 && q.length <= 80) {
+      var maxEdits = math.min(3, q.length ~/ 4);
+      for (var i = 0; i < titles.length && maxEdits > 0; i++) {
+        if ((titles[i].length - q.length).abs() > maxEdits) continue;
+        final distance = _levenshtein(titles[i], q, maxEdits);
+        if (distance <= maxEdits) {
+          best = i;
+          maxEdits = distance - 1;
         }
       }
     }
+    if (best < 0) return items;
 
-    // Only hoist if the best match is reasonably close (e.g. less than 3 typos, or exact)
-    // If it's a long query, allow more typos proportionally.
-    final maxAllowedDistance = math.max(2, (queryLower.length * 0.3).ceil());
-
-    if (bestMatchIndex >= 0 && minDistance <= maxAllowedDistance) {
-      if (bestMatchIndex > 0) {
-        final bestMatch = items.removeAt(bestMatchIndex);
-        items.insert(0, bestMatch);
-      }
-
-      // Hoist associated artists immediately under a top non-artist match
-      final topType = items[0]['type'] ?? 'song';
-      final topArtistStr = items[0]['artist'] ?? '';
-      if (topType != 'artist' && topArtistStr.isNotEmpty) {
-        final artistNames = topArtistStr
-            .split(',')
-            .map((e) => e.trim().toLowerCase())
-            .where((e) => e.isNotEmpty)
-            .toList();
-
-        final artistsToHoist = <Map<String, String>>[];
-
-        items.removeWhere((track) {
-          if (track['type'] == 'artist') {
-            final trackTitle = (track['title'] ?? '').toLowerCase();
-            if (artistNames.any(
-              (aName) =>
-                  trackTitle.contains(aName) || aName.contains(trackTitle),
-            )) {
-              artistsToHoist.add(track);
-              return true;
-            }
-          }
+    final first = items.removeAt(best);
+    final artists = _normalize(first['artist'])
+        .split(',')
+        .map((s) => s.trim())
+        .toSet()
+      ..remove('');
+    final related = <Map<String, String>>[];
+    if (first['type'] != 'artist' && artists.isNotEmpty) {
+      items.removeWhere((item) {
+        if (item['type'] != 'artist' ||
+            !artists.contains(_normalize(item['title']))) {
           return false;
-        });
-
-        items.insertAll(1, artistsToHoist);
-      }
+        }
+        related.add(item);
+        return true;
+      });
     }
-
-    return items;
+    return [first, ...related, ...items];
   }
 
-  /// Calculates the Levenshtein distance between two strings
-  static int _levenshtein(String a, String b) {
-    if (a.isEmpty) return b.length;
-    if (b.isEmpty) return a.length;
-
-    List<int> v0 = List.generate(b.length + 1, (i) => i);
-    List<int> v1 = List<int>.filled(b.length + 1, 0);
-
-    for (int i = 0; i < a.length; i++) {
-      v1[0] = i + 1;
-      for (int j = 0; j < b.length; j++) {
-        final cost = a[i] == b[j] ? 0 : 1;
-        v1[j + 1] = math.min(math.min(v1[j] + 1, v0[j + 1] + 1), v0[j] + cost);
+  // Edits outside this diagonal band cannot beat the current match.
+  static int _levenshtein(String a, String b, int limit) {
+    var previous = List.generate(b.length + 1, (i) => i);
+    var row = List<int>.filled(b.length + 1, limit + 1);
+    for (var i = 1; i <= a.length; i++) {
+      final low = math.max(1, i - limit);
+      final high = math.min(b.length, i + limit);
+      row[low - 1] = low == 1 ? i : limit + 1;
+      if (high < b.length) row[high + 1] = limit + 1;
+      var minDistance = limit + 1;
+      for (var j = low; j <= high; j++) {
+        final cost = a.codeUnitAt(i - 1) == b.codeUnitAt(j - 1) ? 0 : 1;
+        row[j] = math.min(
+            math.min(row[j - 1], previous[j]) + 1, previous[j - 1] + cost);
+        minDistance = math.min(minDistance, row[j]);
       }
-      for (int j = 0; j <= b.length; j++) {
-        v0[j] = v1[j];
-      }
+      if (minDistance > limit) return limit + 1;
+      final tmp = row;
+      row = previous;
+      previous = tmp;
     }
-    return v1[b.length];
+    return previous.last;
   }
 
   /// Extracts explicitly unmasked subtitles for UI displaying.
@@ -137,5 +129,48 @@ class SearchAlgorithm {
     } else {
       return topArtist.isNotEmpty ? 'Song • $topArtist' : 'Song';
     }
+  }
+}
+
+/// Normalize once per library snapshot rather than once per keystroke.
+class SearchIndex {
+  final _rows =
+      <({Map<String, String> track, String title, String text, String type})>[];
+
+  SearchIndex(Iterable<Map<String, String>> tracks) {
+    final seen = <String>{};
+    for (final track in tracks) {
+      final id = track['videoId'] ?? '';
+      if (id.isEmpty || !seen.add(id)) continue;
+      final title = SearchAlgorithm._normalize(track['title']);
+      final artist = SearchAlgorithm._normalize(track['artist']);
+      _rows.add((
+        track: track,
+        type: track['type'] ?? 'song',
+        title: title,
+        text: '$title $artist',
+      ));
+    }
+  }
+
+  List<Map<String, String>> matches(String query, {String? filterType}) {
+    final q = SearchAlgorithm._normalize(query);
+    if (q.isEmpty) return [];
+    final words = q.split(' ');
+    final exact = <Map<String, String>>[];
+    final prefix = <Map<String, String>>[];
+    final other = <Map<String, String>>[];
+    for (final row in _rows) {
+      if (filterType != null && '${row.type}s' != filterType) continue;
+      if (row.title == q) {
+        exact.add(row.track);
+        if (exact.length == 12) break;
+      } else if (prefix.length < 12 && row.title.startsWith(q)) {
+        prefix.add(row.track);
+      } else if (other.length < 12 && words.every(row.text.contains)) {
+        other.add(row.track);
+      }
+    }
+    return [...exact, ...prefix, ...other].take(12).toList();
   }
 }

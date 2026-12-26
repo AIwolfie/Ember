@@ -59,8 +59,19 @@ private object PlaybackLockManager {
 
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.example.ember/python"
-    private val executor = Executors.newFixedThreadPool(4)
+    private val executor = Executors.newFixedThreadPool(6)
+    private val searchExecutor = Executors.newFixedThreadPool(2)
+    // Only accessed from worker threads. Importing Python can block a frame
+    // even when a different thread is already loading this module.
+    private val module by lazy {
+        if (!Python.isStarted()) {
+            Python.start(AndroidPlatform(applicationContext))
+        }
+        Python.getInstance().getModule("android_api")
+    }
+    // Reserve foreground capacity even when three upcoming songs are being resolved.
     private val streamExecutor = Executors.newFixedThreadPool(2)
+    private val preloadExecutor = Executors.newFixedThreadPool(2)
 
     override fun provideFlutterEngine(context: Context): FlutterEngine? {
         return AudioServicePlugin.getFlutterEngine(context)
@@ -68,8 +79,19 @@ class MainActivity: FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!Python.isStarted()) {
-            Python.start(AndroidPlatform(this))
+        // Python clients are thread-local. Start both workers in each pool,
+        // otherwise a first tap goes to a new, cold worker.
+        repeat(2) {
+            streamExecutor.execute {
+                try {
+                    module.callAttr("warmup", "stream")
+                } catch (_: Exception) {}
+            }
+            searchExecutor.execute {
+                try {
+                    module.callAttr("warmup", "catalog")
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -78,6 +100,8 @@ class MainActivity: FlutterActivity() {
             PlaybackLockManager.setEnabled(this, false)
             executor.shutdownNow()
             streamExecutor.shutdownNow()
+            preloadExecutor.shutdownNow()
+            searchExecutor.shutdownNow()
         }
         super.onDestroy()
     }
@@ -97,18 +121,15 @@ class MainActivity: FlutterActivity() {
                 return@setMethodCallHandler
             }
 
-            val py = Python.getInstance()
-            val module = py.getModule("android_api")
-            
             when (call.method) {
                 "search" -> {
                     val query = call.argument<String>("query")
                     val filter = call.argument<String>("filter")
-                    executor.execute {
+                    val worker = if (call.argument<Boolean>("interactive") == true) searchExecutor else executor
+                    worker.execute {
                         try {
-                            val res = module.callAttr("search", query, filter)
-                            val kotlinList = res.asList().map { it.asMap().mapKeys { k -> k.key.toString() }.mapValues { v -> v.value.toString() } }
-                            runOnUiThread { result.success(kotlinList) }
+                            val res = module.callAttr("search_json", query, filter).toString()
+                            runOnUiThread { result.success(res) }
                         } catch (e: Exception) {
                             runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }
                         }
@@ -118,9 +139,18 @@ class MainActivity: FlutterActivity() {
                     val seedId = call.argument<String>("seedId")
                     executor.execute {
                         try {
-                            val res = module.callAttr("similar", seedId)
-                            val kotlinList = res.asList().map { it.asMap().mapKeys { k -> k.key.toString() }.mapValues { v -> v.value.toString() } }
-                            runOnUiThread { result.success(kotlinList) }
+                            val res = module.callAttr("similar_json", seedId).toString()
+                            runOnUiThread { result.success(res) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }
+                        }
+                    }
+                }
+                "top_artists" -> {
+                    executor.execute {
+                        try {
+                            val res = module.callAttr("top_artists_json").toString()
+                            runOnUiThread { result.success(res) }
                         } catch (e: Exception) {
                             runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }
                         }
@@ -129,7 +159,8 @@ class MainActivity: FlutterActivity() {
                 "get_stream_url" -> {
                     val videoId = call.argument<String>("videoId")
                     val forceRefresh = call.argument<Boolean>("forceRefresh") ?: false
-                    streamExecutor.execute {
+                    val worker = if (call.argument<Boolean>("preload") == true) preloadExecutor else streamExecutor
+                    worker.execute {
                         try {
                             val res = module.callAttr("get_stream_url", videoId, forceRefresh).asMap()
                             val kotlinMap = res.mapKeys { it.key.toString() }.mapValues { it.value?.toString() }
@@ -213,9 +244,8 @@ class MainActivity: FlutterActivity() {
                     val limit = call.argument<Int>("limit") ?: 24
                     executor.execute {
                         try {
-                            val res = module.callAttr("related_tracks", videoId, limit)
-                            val kotlinList = res.asList().map { it.asMap().mapKeys { k -> k.key.toString() }.mapValues { v -> v.value.toString() } }
-                            runOnUiThread { result.success(kotlinList) }
+                            val res = module.callAttr("related_tracks_json", videoId, limit).toString()
+                            runOnUiThread { result.success(res) }
                         } catch (e: Exception) {
                             runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }
                         }
@@ -226,9 +256,8 @@ class MainActivity: FlutterActivity() {
                     val limit = call.argument<Int>("limit") ?: 24
                     executor.execute {
                         try {
-                            val res = module.callAttr("mood_mix", mood, limit)
-                            val kotlinList = res.asList().map { it.asMap().mapKeys { k -> k.key.toString() }.mapValues { v -> v.value.toString() } }
-                            runOnUiThread { result.success(kotlinList) }
+                            val res = module.callAttr("mood_mix_json", mood, limit).toString()
+                            runOnUiThread { result.success(res) }
                         } catch (e: Exception) {
                             runOnUiThread { result.error("PYTHON_ERROR", e.message, null) }
                         }

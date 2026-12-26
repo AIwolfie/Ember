@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:audio_session/audio_session.dart';
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:just_audio/just_audio.dart';
@@ -20,11 +22,19 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
 
   // ignore: deprecated_member_use
   ConcatenatingAudioSource _playlist = ConcatenatingAudioSource(children: []);
-  bool _isPreloading = false;
+  int _preloadTicket = 0;
+  int _requestedQueueLength = 0;
+  String? _primingId;
+  Future<List<Map<String, String>>>? _pendingRadio;
+  List<Map<String, String>>? _radioBase;
+  int _radioGeneration = -1;
+  final void Function(Map<String, String>)? onTrackStarted;
+  bool _sourceReady = false;
   bool _isRecoveringError = false;
   bool _isHandlingCompletion = false;
   bool _shouldBePlaying = false;
   bool _wakeLockHeld = false;
+  bool _audioSessionActive = false;
   int _queueGeneration = 0;
   DateTime _lastPositionProgressAt = DateTime.now();
   Duration _lastRecordedPosition = Duration.zero;
@@ -35,6 +45,8 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   Map<String, String>? _sessionTrack;
   Map<String, String>? _lastEnjoyedTrack;
   int _sessionAccumulatedMs = 0;
+  int _sessionDurationMs = 0;
+  bool _reportedStart = false;
   DateTime? _sessionPlayStartedAt;
   String _sessionSource = 'queue';
 
@@ -47,18 +59,19 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   Timer? _resumeSaveTimer;
   Timer? _stallWatchdogTimer;
 
-  AudioBloc() : super(const AudioState()) {
+  AudioBloc({this.onTrackStarted, AudioPlayer? audioPlayer}) : super(const AudioState()) {
     // Instantiate AudioPlayer without attaching AndroidEqualizer in AudioPipeline;
     // enabling android.media.audiofx.Equalizer by default conflicts with Bluetooth
     // A2DP/LE Audio offload and HAL routing on many Android devices, muting earbuds.
-    // Configure generous Android buffering so lock-screen network dips don't stall playback.
-    player = AudioPlayer(
+    // Start with a small amount of playable audio. Keep the larger buffer
+    // for rebuffering and the full steady-state buffer for unstable networks.
+    player = audioPlayer ?? AudioPlayer(
       audioLoadConfiguration: const AudioLoadConfiguration(
         androidLoadControl: AndroidLoadControl(
-          minBufferDuration: Duration(seconds: 30),
-          maxBufferDuration: Duration(seconds: 120),
-          bufferForPlaybackDuration: Duration(milliseconds: 2500),
-          bufferForPlaybackAfterRebufferDuration: Duration(seconds: 5),
+          minBufferDuration: Duration(seconds: 20),
+          maxBufferDuration: Duration(seconds: 90),
+          bufferForPlaybackDuration: Duration(milliseconds: 220),
+          bufferForPlaybackAfterRebufferDuration: Duration(milliseconds: 1200),
         ),
       ),
     );
@@ -67,7 +80,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     _loadResumeState();
 
     _resumeSaveTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      if (player.playing && state.currentTrack != null) {
+      if (_sourceReady && player.playing && state.currentTrack != null) {
         DatabaseService.instance.saveResumeState(
             state.currentTrack!, player.position.inMilliseconds);
       }
@@ -82,7 +95,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       _shouldBePlaying = false;
       _syncWakeLock();
       player.pause();
-      if (state.currentTrack != null) {
+      if (_sourceReady && state.currentTrack != null) {
         DatabaseService.instance.saveResumeState(
             state.currentTrack!, player.position.inMilliseconds);
       }
@@ -91,11 +104,12 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       _shouldBePlaying = true;
       _lastPositionProgressAt = DateTime.now();
       _syncWakeLock();
+      if (state.isFetchingStream) return;
       if (player.audioSource == null &&
           state.currentTrack != null &&
           state.queue.isEmpty) {
         add(AudioPlayQueue([state.currentTrack!], startIndex: 0));
-      } else if (player.processingState == ProcessingState.idle &&
+      } else if ((!_sourceReady || player.processingState == ProcessingState.idle) &&
           state.currentTrack != null) {
         final videoId = state.currentTrack!['videoId'];
         final idx = _currentQueueIndex();
@@ -109,13 +123,16 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
           );
         }
       } else {
-        final session = await AudioSession.instance;
-        await session.setActive(true);
-        await player.play();
+        final gen = _queueGeneration;
+        await _ensureAudioSessionActive();
+        if (!isClosed && gen == _queueGeneration && _shouldBePlaying) {
+          unawaited(player.play());
+        }
       }
     });
 
     on<AudioSetResumeState>((event, emit) {
+      if (_queueGeneration != 0 || state.currentTrack != null) return;
       emit(state.copyWith(
         currentTrack: event.track,
         resumePositionMs: event.positionMs,
@@ -123,13 +140,21 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     });
 
     on<AudioStop>((event, emit) {
+      _queueGeneration++;
+      _sourceReady = false;
+      _flushSessionTelemetry();
+      emit(state.copyWith(isFetchingStream: false));
       _shouldBePlaying = false;
+      _audioSessionActive = false;
       _syncWakeLock();
       return player.stop();
     });
     on<AudioClear>((event, emit) {
       _shouldBePlaying = false;
+      _audioSessionActive = false;
       _queueGeneration++;
+      _sourceReady = false;
+      _flushSessionTelemetry();
       _lastKnownPositions.clear();
       _syncWakeLock();
       player.stop();
@@ -143,21 +168,17 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     on<AudioPlayerStateChanged>((event, emit) {
       final wasPlaying = state.playerState?.playing == true;
       emit(state.copyWith(playerState: event.playerState));
-      if (event.playerState.playing) {
-        _shouldBePlaying = true;
-        _sessionPlayStartedAt ??= DateTime.now();
-      } else {
-        if (_sessionPlayStartedAt != null) {
-          _sessionAccumulatedMs +=
-              DateTime.now().difference(_sessionPlayStartedAt!).inMilliseconds;
-          _sessionPlayStartedAt = null;
-        }
-        if (wasPlaying &&
-            event.playerState.processingState == ProcessingState.ready) {
-          // Genuine transition from playing -> paused (notification, earbuds, or audio focus).
-          _shouldBePlaying = false;
-        }
+      if (!_sourceReady || state.isFetchingStream) {
+        _syncWakeLock();
+        return;
       }
+      if (event.playerState.playing && player.playing) {
+        _shouldBePlaying = true;
+      } else if (wasPlaying && !player.playing &&
+          event.playerState.processingState == ProcessingState.ready) {
+        _shouldBePlaying = false;
+      }
+      _syncSessionClock();
       _syncWakeLock();
       if (event.playerState.processingState == ProcessingState.completed) {
         _handlePlaybackCompleted();
@@ -179,7 +200,12 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     });
 
     on<AudioUpdateQueue>((event, emit) {
+      if (event.generation != _queueGeneration ||
+          !identical(event.baseQueue, state.queue)) {
+        return;
+      }
       emit(state.copyWith(queue: event.newQueue));
+      _preloadNext(_currentQueueIndex() + 1);
     });
 
     on<AudioPlayNext>(_onPlayNext);
@@ -197,12 +223,14 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     });
 
     _positionSub = player.positionStream.listen((position) {
+      if (!_sourceReady || state.isFetchingStream) return;
       if (position != _lastRecordedPosition) {
         _lastRecordedPosition = position;
         _lastPositionProgressAt = DateTime.now();
       }
       final videoId = state.currentTrack?['videoId'];
       if (videoId != null && position > Duration.zero && player.playing) {
+        _sessionDurationMs = player.duration?.inMilliseconds ?? _sessionDurationMs;
         _lastKnownPositions[videoId] = position;
       }
     });
@@ -231,8 +259,14 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   }
 
   Future<void> _loadResumeState() async {
-    final resumeState = await DatabaseService.instance.getResumeState();
-    if (resumeState != null &&
+    Map<String, dynamic>? resumeState;
+    try {
+      resumeState = await DatabaseService.instance.getResumeState();
+    } catch (e) {
+      debugPrint('Could not restore last track: $e');
+      return;
+    }
+    if (!isClosed && _queueGeneration == 0 && resumeState != null &&
         state.currentTrack == null &&
         state.queue.isEmpty) {
       final track = resumeState['track'] as Map<String, String>;
@@ -246,7 +280,8 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
 
   @override
   Future<void> close() {
-    _flushSessionTelemetry(steerQueue: false);
+    _queueGeneration++;
+    _flushSessionTelemetry();
     _currentIndexSub?.cancel();
     _playerStateSub?.cancel();
     _positionSub?.cancel();
@@ -256,12 +291,21 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     _stallWatchdogTimer?.cancel();
     _shouldBePlaying = false;
     PythonService.setPlaybackWakeLock(false);
-    if (state.currentTrack != null) {
+    if (_sourceReady && state.currentTrack != null) {
       DatabaseService.instance
           .saveResumeState(state.currentTrack!, player.position.inMilliseconds);
     }
     player.dispose();
     return super.close();
+  }
+
+  Future<void> _ensureAudioSessionActive() async {
+    if (_audioSessionActive) return;
+    try {
+      final session = await AudioSession.instance;
+      await session.setActive(true);
+      _audioSessionActive = true;
+    } catch (_) {}
   }
 
   void _syncWakeLock({bool forceFetching = false}) {
@@ -281,6 +325,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   int _currentQueueIndex() {
     final track = state.currentTrack;
     if (track == null || state.queue.isEmpty) return -1;
+    if (state.isFetchingStream) return state.nativeIndexOffset;
     if (player.audioSource != null && player.currentIndex != null) {
       final candidate = state.nativeIndexOffset + player.currentIndex!;
       if (candidate >= 0 &&
@@ -318,6 +363,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   Future<void> _recoverCurrentTrack({bool forceRefresh = true}) async {
     if (isClosed || _isRecoveringError || state.queue.isEmpty) return;
     _isRecoveringError = true;
+    final gen = _queueGeneration;
     try {
       final currQueueIndex = _currentQueueIndex();
       if (currQueueIndex < 0 || currQueueIndex >= state.queue.length) return;
@@ -333,7 +379,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
           await PythonService.invalidateStreamUrl(videoId);
         }
         await Future.delayed(Duration(milliseconds: 600 * attempt));
-        if (!isClosed && _shouldBePlaying) {
+        if (!isClosed && gen == _queueGeneration && _shouldBePlaying && _currentQueueIndex() == currQueueIndex) {
           _lastPositionProgressAt = DateTime.now();
           add(
             AudioPlayQueue(
@@ -348,7 +394,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
         }
       }
 
-      if (currQueueIndex + 1 < state.queue.length && !isClosed && _shouldBePlaying) {
+      if (currQueueIndex + 1 < state.queue.length && !isClosed && gen == _queueGeneration && _shouldBePlaying && _currentQueueIndex() == currQueueIndex) {
         add(AudioPlayQueue(state.queue, startIndex: currQueueIndex + 1));
       }
     } finally {
@@ -359,11 +405,16 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   Future<void> _updatePalette(String url) async {
     try {
       final palette = await PaletteGenerator.fromImageProvider(
-        NetworkImage(url),
+        ResizeImage(
+          CachedNetworkImageProvider(url),
+          width: 64,
+          height: 64,
+        ),
       );
       final dominantColor =
           palette.dominantColor?.color ?? palette.mutedColor?.color;
-      if (dominantColor != null && !isClosed) {
+      if (dominantColor != null && !isClosed &&
+          state.currentTrack?['artworkUrl'] == url) {
         add(AudioDominantColorUpdated(dominantColor));
       }
     } catch (e) {
@@ -373,187 +424,210 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
 
   void _beginSessionTelemetry(Map<String, String> track, {String source = 'queue'}) {
     if (_sessionTrack?['videoId'] == track['videoId']) return;
-    _flushSessionTelemetry(steerQueue: true);
+    _flushSessionTelemetry();
     _sessionTrack = track;
-    _sessionAccumulatedMs = 0;
-    _sessionPlayStartedAt = player.playing ? DateTime.now() : null;
+    _reportedStart = false;
+    _sessionDurationMs = player.duration?.inMilliseconds ?? 0;
     _sessionSource = source;
+    _syncSessionClock();
   }
 
-  void _flushSessionTelemetry({required bool steerQueue}) {
+  // Count audible time only. just_audio can report playing during buffering.
+  void _syncSessionClock() {
     final track = _sessionTrack;
     if (track == null) return;
-    if (_sessionPlayStartedAt != null) {
-      _sessionAccumulatedMs +=
-          DateTime.now().difference(_sessionPlayStartedAt!).inMilliseconds;
+    if (_sourceReady && player.playing && player.processingState == ProcessingState.ready) {
+      _sessionPlayStartedAt ??= DateTime.now();
+      _sessionDurationMs = player.duration?.inMilliseconds ?? _sessionDurationMs;
+      if (!_reportedStart) {
+        _reportedStart = true;
+        onTrackStarted?.call(track);
+      }
+    } else if (_sessionPlayStartedAt != null) {
+      _sessionAccumulatedMs += DateTime.now().difference(_sessionPlayStartedAt!).inMilliseconds;
       _sessionPlayStartedAt = null;
     }
-    final playedMs = _sessionAccumulatedMs;
-    final durationMs = player.duration?.inMilliseconds ?? 0;
-    final src = _sessionSource;
+  }
+
+  void _flushSessionTelemetry() {
+    final track = _sessionTrack;
+    if (track == null) return;
+    final playedMs = _sessionAccumulatedMs + (_sessionPlayStartedAt == null
+        ? 0 : DateTime.now().difference(_sessionPlayStartedAt!).inMilliseconds);
     _sessionTrack = null;
+    _sessionPlayStartedAt = null;
     _sessionAccumulatedMs = 0;
     if (playedMs < 1500) return;
 
-    RecommenderService.instance
-        .recordPlaybackTelemetry(
+    // Keep explicit queue items intact. Use the last enjoyed track as a
+    // secondary seed when the next radio extension is needed.
+    if (playedMs >= 20000) _lastEnjoyedTrack = track;
+    unawaited(RecommenderService.instance.recordPlaybackTelemetry(
       track: track,
       playedMs: playedMs,
-      durationMs: durationMs,
-      source: src,
-    )
-        .then((skippedEarly) {
-      if (!skippedEarly && playedMs >= 20000) {
-        _lastEnjoyedTrack = track;
+      durationMs: _sessionDurationMs,
+      source: _sessionSource,
+    ).catchError((Object e) {
+      debugPrint('Could not save play event: $e');
+      return false;
+    }));
+  }
+
+  /// Prepare metadata only. Never start a player, take audio focus, change the
+  /// queue, or log a listen until a tap is confirmed.
+  Future<void> prepareTrack(Map<String, String> track, {bool speculative = false}) async {
+    final id = track['videoId'] ?? '';
+    final type = track['type'] ?? 'song';
+    if (isClosed || id.isEmpty || (type != 'song' && type != 'video') ||
+        _primingId == id || PythonService.getCachedStreamUrlSync(id) != null) {
+      return;
+    }
+    if (speculative && (_primingId != null || state.isFetchingStream)) return;
+    if (speculative) _primingId = id;
+    try {
+      final download = await DatabaseService.instance.getDownload(id);
+      if (download != null || isClosed || (speculative && state.isFetchingStream)) {
+        return;
       }
-      if (skippedEarly && steerQueue && !isClosed && state.queue.isNotEmpty) {
-        final anchor = _lastEnjoyedTrack;
-        if (anchor != null &&
-            anchor['videoId'] != null &&
-            anchor['videoId'] != track['videoId']) {
-          // Drop un-queued tail items beyond what is already buffered in ExoPlayer
-          // and steer upcoming radio from the last enjoyed track.
-          final keepCount =
-              (state.nativeIndexOffset + _playlist.length).clamp(0, state.queue.length);
-          final trimmedQueue = state.queue.sublist(0, keepCount);
-          _checkAndLoadRadio(
-            baseQueue: trimmedQueue,
-            overrideSeed: anchor,
-          );
-        }
+      await PythonService.getStreamUrl(id, preload: speculative);
+    } catch (e) {
+      debugPrint('Could not prepare playback metadata: $e');
+    } finally {
+      if (speculative) _primingId = null;
+    }
+  }
+
+  // Only seek inside the prepared player if the requested queue still lines
+  // up with every native entry. The same song in a different playlist must
+  // play the newly selected playlist's remaining tracks.
+  bool _canReuseQueue(AudioPlayQueue event) {
+    if (event.isRecovery || !_sourceReady || state.isFetchingStream ||
+        player.processingState != ProcessingState.ready) {
+      return false;
+    }
+    final nativeIndex = event.startIndex - state.nativeIndexOffset;
+    if (nativeIndex < 0 || nativeIndex >= _playlist.length) return false;
+    final tracks = event.tracks;
+    if (tracks.length > state.queue.length ||
+        (tracks.length != state.queue.length && tracks.length != _requestedQueueLength)) {
+      return false;
+    }
+    for (var i = 0; i < tracks.length; i++) {
+      if (tracks[i]['videoId'] != state.queue[i]['videoId']) return false;
+    }
+    final sequence = _playlist.sequence;
+    for (var i = 0; i < sequence.length; i++) {
+      final item = sequence[i].tag;
+      final position = state.nativeIndexOffset + i;
+      if (position >= state.queue.length || item is! MediaItem ||
+          item.id != state.queue[position]['videoId']) {
+        return false;
       }
-    }).catchError((_) {});
+    }
+    return true;
   }
 
   Future<void> _onPlayQueue(
     AudioPlayQueue event,
     Emitter<AudioState> emit,
   ) async {
+    final offset = event.startIndex;
+    if (offset < 0 || offset >= event.tracks.length) return;
     final gen = ++_queueGeneration;
-    if (!event.isRecovery) {
-      _trackRetryCounts.clear();
-    }
+    bool current() => !isClosed && !emit.isDone && gen == _queueGeneration;
+    final reuse = _canReuseQueue(event);
+    final queue = reuse ? state.queue : List<Map<String, String>>.from(event.tracks);
+    if (!reuse) _requestedQueueLength = queue.length;
+    final track = queue[offset];
+    final videoId = track['videoId'] ?? '';
+    final resumeMs = state.currentTrack?['videoId'] == videoId
+        ? state.resumePositionMs ?? 0 : 0;
+    final startPosition = event.initialPosition ?? Duration(milliseconds: resumeMs);
+
+    _sourceReady = false;
     _shouldBePlaying = true;
     _lastPositionProgressAt = DateTime.now();
-    _syncWakeLock(forceFetching: true);
-
-    final queue = List<Map<String, String>>.from(event.tracks);
-    final offset = event.startIndex;
-    if (offset < 0 || offset >= queue.length) return;
-    final currentTrack = queue[offset];
     if (!event.isRecovery) {
-      _beginSessionTelemetry(currentTrack, source: 'queue');
-      // Silence previous song immediately while AudioService remains foreground-alive
-      // so audio matches the newly tapped song card right away.
-      if (player.playing) {
-        await player.pause();
-      }
-    }
-    final videoId = currentTrack['videoId'];
-    final resumeMs = (state.currentTrack?['videoId'] == videoId)
-        ? state.resumePositionMs
-        : null;
-    final startPosition = event.initialPosition ??
-        ((resumeMs != null && resumeMs > 0)
-            ? Duration(milliseconds: resumeMs)
-            : Duration.zero);
-
-    emit(
-      state.copyWithNullified(dominantColor: true).copyWith(
-            queue: queue,
-            nativeIndexOffset: offset,
-            currentTrack: currentTrack,
-            resumePositionMs: 0,
-            isFetchingStream: true,
-          ),
-    );
-
-    if (currentTrack['artworkUrl'] != null &&
-        currentTrack['artworkUrl']!.isNotEmpty) {
-      _updatePalette(currentTrack['artworkUrl']!);
-    }
-
-    // Do NOT call player.stop() before resolving the stream URL: stopping
-    // transitions AudioService into ProcessingState.idle and triggers stopSelf(),
-    // which Android 12+ blocks from restarting once the phone screen is locked.
-    final firstSource = await _createAudioSource(
-      currentTrack,
-      forceRefresh: event.isRecovery,
-    );
-
-    if (isClosed || gen != _queueGeneration) {
-      emit(state.copyWith(isFetchingStream: false));
-      return;
-    }
-
-    if (firstSource != null) {
-      // ignore: deprecated_member_use
-      final newPlaylist = ConcatenatingAudioSource(children: [firstSource]);
-      _playlist = newPlaylist;
-      try {
-        await player.setAudioSource(
-          newPlaylist,
-          initialPosition: startPosition,
-        );
-        emit(state.copyWith(isFetchingStream: false));
-        _lastPositionProgressAt = DateTime.now();
-        final session = await AudioSession.instance;
-        await session.setActive(true);
-        _syncWakeLock();
-        player.play();
-        // Preload next tracks safely for this queue generation
-        _preloadNext(offset + 1, queueOverride: queue, generation: gen);
-        return;
-      } catch (e) {
-        debugPrint("Error preparing/playing audio source for $videoId: $e");
-        emit(state.copyWith(isFetchingStream: false));
-        if (videoId != null && (_trackRetryCounts[videoId] ?? 0) < 3) {
-          final attempt = (_trackRetryCounts[videoId] ?? 0) + 1;
-          _trackRetryCounts[videoId] = attempt;
-          await PythonService.invalidateStreamUrl(videoId);
-          await Future.delayed(Duration(milliseconds: 700 * attempt));
-          if (!isClosed && gen == _queueGeneration && _shouldBePlaying) {
-            add(
-              AudioPlayQueue(
-                queue,
-                startIndex: offset,
-                initialPosition: startPosition,
-                isRecovery: true,
-              ),
-            );
-            return;
-          }
-        }
-      }
+      _trackRetryCounts.clear();
+      _flushSessionTelemetry();
     } else {
-      emit(state.copyWith(isFetchingStream: false));
-      if (videoId != null && (_trackRetryCounts[videoId] ?? 0) < 2) {
-        final attempt = (_trackRetryCounts[videoId] ?? 0) + 1;
-        _trackRetryCounts[videoId] = attempt;
-        await PythonService.invalidateStreamUrl(videoId);
-        await Future.delayed(Duration(milliseconds: 900 * attempt));
-        if (!isClosed && gen == _queueGeneration && _shouldBePlaying) {
-          add(
-            AudioPlayQueue(
-              queue,
-              startIndex: offset,
-              initialPosition: startPosition,
-              isRecovery: true,
-            ),
-          );
-          return;
-        }
+      _syncSessionClock();
+    }
+    emit(state.copyWithNullified(dominantColor: true).copyWith(
+      queue: queue,
+      nativeIndexOffset: reuse ? state.nativeIndexOffset : offset,
+      currentTrack: track,
+      resumePositionMs: 0,
+      isFetchingStream: true,
+    ));
+    _syncWakeLock();
+    final session = _ensureAudioSessionActive();
+    var permanent = false;
+    try {
+      if (reuse) {
+        final nativeIndex = offset - state.nativeIndexOffset;
+        await Future.wait([
+          player.seek(startPosition, index: nativeIndex).timeout(const Duration(seconds: 5)),
+          session,
+        ]);
+      } else {
+        // Resolve concurrently with pausing. Stop would tear down Android's
+        // foreground audio service and add another startup to every switch.
+        final pause = player.playing ? player.pause() : Future<void>.value();
+        final resolved = await _createAudioSource(track, forceRefresh: event.isRecovery);
+        if (!current()) return;
+        permanent = resolved.permanent;
+        final firstSource = resolved.source;
+        if (firstSource == null) throw StateError('No playable source');
+        await pause;
+        if (!current()) return;
+        // ignore: deprecated_member_use
+        final playlist = ConcatenatingAudioSource(children: [firstSource]);
+        _playlist = playlist;
+        await Future.wait([
+          player.setAudioSource(playlist, initialPosition: startPosition)
+              .timeout(const Duration(seconds: 18)),
+          session,
+        ]);
       }
+      if (!current()) return;
+      _sourceReady = true;
+      emit(state.copyWith(isFetchingStream: false));
+      _lastPositionProgressAt = DateTime.now();
+      _beginSessionTelemetry(track);
+      if (_shouldBePlaying && !player.playing) unawaited(player.play());
+      _syncWakeLock();
+      unawaited(_preloadNext(offset + 1));
+      // Palette computation competes with decoding and should follow play.
+      if ((track['artworkUrl'] ?? '').isNotEmpty) {
+        unawaited(_updatePalette(track['artworkUrl']!));
+      }
+      return;
+    } catch (e) {
+      if (!current()) return;
+      debugPrint('Error preparing audio source for $videoId: $e');
     }
 
-    if (offset + 1 < queue.length &&
-        !isClosed &&
-        gen == _queueGeneration &&
-        _shouldBePlaying) {
-      add(AudioPlayQueue(queue, startIndex: offset + 1));
+    if (!current()) return;
+    final attempt = (_trackRetryCounts[videoId] ?? 0) + 1;
+    if (!permanent && videoId.isNotEmpty && attempt <= 2 && _shouldBePlaying) {
+      _trackRetryCounts[videoId] = attempt;
+      await PythonService.invalidateStreamUrl(videoId);
+      if (attempt > 1) await Future<void>.delayed(const Duration(milliseconds: 500));
+      if (!current()) return;
+      if (_shouldBePlaying) {
+        add(AudioPlayQueue(state.queue, startIndex: offset,
+            initialPosition: startPosition, isRecovery: true));
+        return;
+      }
+    }
+    if (offset + 1 < state.queue.length && _shouldBePlaying) {
+      add(AudioPlayQueue(state.queue, startIndex: offset + 1));
     } else {
       _shouldBePlaying = false;
-      _syncWakeLock();
+      emit(state.copyWith(isFetchingStream: false));
+      await player.stop();
+      if (current()) _syncWakeLock();
     }
   }
 
@@ -562,10 +636,12 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     Emitter<AudioState> emit,
   ) async {
     final index = event.index;
+    if (!_sourceReady || state.isFetchingStream || index != player.currentIndex) return;
     if (index != null && state.queue.isNotEmpty) {
       final queueIndex = state.nativeIndexOffset + index;
       if (queueIndex < state.queue.length) {
         final track = state.queue[queueIndex];
+        if (track['videoId'] == state.currentTrack?['videoId']) return;
         _beginSessionTelemetry(track, source: 'autoplay');
 
         emit(
@@ -591,22 +667,20 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     _shouldBePlaying = true;
     _lastPositionProgressAt = DateTime.now();
     _syncWakeLock();
-    if (player.hasNext) {
+    final gen = _queueGeneration;
+    if (_sourceReady && player.hasNext) {
       await player.seekToNext();
-      if (!player.playing) {
-        final session = await AudioSession.instance;
-        await session.setActive(true);
-        player.play();
+      if (!player.playing && !isClosed && gen == _queueGeneration && _shouldBePlaying) {
+        unawaited(player.play());
       }
       return;
     }
-    final currNative = player.currentIndex ?? 0;
-    final nextQueueIndex = state.nativeIndexOffset + currNative + 1;
+    final nextQueueIndex = _currentQueueIndex() + 1;
     var activeQueue = state.queue;
     if (nextQueueIndex >= activeQueue.length) {
       activeQueue = await _checkAndLoadRadio(baseQueue: activeQueue);
     }
-    if (nextQueueIndex < activeQueue.length && !isClosed) {
+    if (nextQueueIndex < activeQueue.length && !isClosed && gen == _queueGeneration && _shouldBePlaying) {
       add(AudioPlayQueue(activeQueue, startIndex: nextQueueIndex));
     }
   }
@@ -618,12 +692,11 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     _shouldBePlaying = true;
     _lastPositionProgressAt = DateTime.now();
     _syncWakeLock();
-    if (player.hasPrevious) {
+    final gen = _queueGeneration;
+    if (_sourceReady && player.hasPrevious) {
       await player.seekToPrevious();
-      if (!player.playing) {
-        final session = await AudioSession.instance;
-        await session.setActive(true);
-        player.play();
+      if (!player.playing && !isClosed && gen == _queueGeneration && _shouldBePlaying) {
+        unawaited(player.play());
       }
     } else if (state.nativeIndexOffset > 0) {
       add(
@@ -641,7 +714,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     final targetIndex = event.targetIndex;
     if (targetIndex < 0 || targetIndex >= state.queue.length) return;
 
-    if (targetIndex >= state.nativeIndexOffset &&
+    if (_sourceReady && targetIndex >= state.nativeIndexOffset &&
         targetIndex < (state.nativeIndexOffset + _playlist.length)) {
       final nativeIndex = targetIndex - state.nativeIndexOffset;
       await player.seek(Duration.zero, index: nativeIndex);
@@ -659,19 +732,21 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       return;
     }
 
-    final currNative = player.currentIndex ?? 0;
-    final currQueue = state.nativeIndexOffset + currNative;
-    final insertQueueIndex = (currQueue + 1).clamp(0, state.queue.length);
-    final insertNativeIndex = (currNative + 1).clamp(0, _playlist.length);
-
+    final currQueue = _currentQueueIndex();
     final newQueue = List<Map<String, String>>.from(state.queue);
-    newQueue.insert(insertQueueIndex, event.track);
+    newQueue.insert(currQueue + 1, event.track);
     emit(state.copyWith(queue: newQueue));
+    if (!_sourceReady) return;
 
-    final source = await _createAudioSource(event.track);
-    if (source != null) {
-      // ignore: deprecated_member_use
-      await _playlist.insert(insertNativeIndex, source);
+    // Rebuild the buffered tail in queue order, even when several Play Next
+    // actions arrive before the first of them finishes resolving.
+    final playlist = _playlist;
+    final start = (player.currentIndex ?? 0) + 1;
+    if (playlist.length > start) {
+      await playlist.removeRange(start, playlist.length);
+    }
+    if (!isClosed && identical(playlist, _playlist)) {
+      unawaited(_preloadNext(currQueue + 1));
     }
   }
 
@@ -689,30 +764,43 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     emit(state.copyWith(queue: newQueue));
 
     // If preloading is near the end, ensure next track is queued
-    _preloadNext(state.nativeIndexOffset + _playlist.length);
+    _preloadNext(_currentQueueIndex() + 1);
   }
 
-  Future<AudioSource?> _createAudioSource(
+  Future<({AudioSource? source, bool permanent})> _createAudioSource(
     Map<String, String> track, {
     bool forceRefresh = false,
+    bool preload = false,
   }) async {
     final videoId = track['videoId'];
-    if (videoId == null) return null;
+    final type = track['type'] ?? 'song';
+    if (videoId == null || videoId.isEmpty || (type != 'song' && type != 'video')) {
+      return (source: null, permanent: true);
+    }
 
     try {
       // Offline/Local check first
-      final dbDownload = await DatabaseService.instance.getDownload(videoId);
+      String? path;
+      try {
+        final download = await DatabaseService.instance.getDownload(videoId);
+        path = download?['filePath'] as String?;
+      } catch (e) {
+        debugPrint('Download lookup failed: $e');
+      }
       String? audioUrl;
-
-      if (dbDownload != null) {
-        audioUrl = 'file://${dbDownload['filePath']}';
+      if (path != null && path.isNotEmpty && await File(path).exists()) {
+        audioUrl = Uri.file(path).toString();
       } else {
         final infoResult = await PythonService.getStreamUrl(
           videoId,
           forceRefresh: forceRefresh,
+          preload: preload,
         );
         if (infoResult is Success<Map<String, String?>>) {
           audioUrl = infoResult.data['url'];
+        } else if (infoResult is Failure<Map<String, String?>> &&
+            infoResult.exception is PermanentStreamFailure) {
+          return (source: null, permanent: true);
         }
       }
 
@@ -721,7 +809,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
         if (track['artworkUrl'] != null && track['artworkUrl']!.isNotEmpty) {
           artUri = Uri.tryParse(track['artworkUrl']!);
         }
-        return AudioSource.uri(
+        final source = AudioSource.uri(
           Uri.parse(audioUrl),
           tag: MediaItem(
             id: videoId,
@@ -731,60 +819,22 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
             artUri: artUri,
           ),
         );
+        return (source: source, permanent: false);
       }
     } catch (e) {
       debugPrint("Error fetching track url for Queue: $e");
     }
-    return null;
+    return (source: null, permanent: false);
   }
 
   Future<void> _onPlayerError(PlayerException error) async {
-    if (isClosed || _isRecoveringError || state.isFetchingStream) return;
-    _isRecoveringError = true;
-    try {
-      final currNative = error.index ?? player.currentIndex ?? 0;
-      final currQueueIndex = state.nativeIndexOffset + currNative;
-      if (currQueueIndex < 0 || currQueueIndex >= state.queue.length) return;
-
-      final track = state.queue[currQueueIndex];
-      final videoId = track['videoId'];
-      final resumePos =
-          (videoId != null ? _lastKnownPositions[videoId] : null) ?? player.position;
-      debugPrint(
-        "Player error (${error.code}: ${error.message}) on $videoId at ${resumePos.inSeconds}s",
-      );
-
-      if (videoId != null && (_trackRetryCounts[videoId] ?? 0) < 3) {
-        final attempt = (_trackRetryCounts[videoId] ?? 0) + 1;
-        _trackRetryCounts[videoId] = attempt;
-        await PythonService.invalidateStreamUrl(videoId);
-        await Future.delayed(Duration(milliseconds: 700 * attempt));
-        if (!isClosed) {
-          _lastPositionProgressAt = DateTime.now();
-          add(
-            AudioPlayQueue(
-              state.queue,
-              startIndex: currQueueIndex,
-              initialPosition: resumePos > const Duration(seconds: 2)
-                  ? resumePos
-                  : Duration.zero,
-              isRecovery: true,
-            ),
-          );
-          return;
-        }
-      }
-
-      if (currQueueIndex + 1 < state.queue.length && !isClosed) {
-        add(AudioPlayQueue(state.queue, startIndex: currQueueIndex + 1));
-      }
-    } finally {
-      _isRecoveringError = false;
-    }
+    if (isClosed || !_sourceReady || !_shouldBePlaying || state.isFetchingStream) return;
+    if (error.index != null && error.index != player.currentIndex) return;
+    await _recoverCurrentTrack();
   }
 
   Future<void> _handlePlaybackCompleted() async {
-    if (isClosed || _isHandlingCompletion) return;
+    if (isClosed || _isHandlingCompletion || !_sourceReady || !_shouldBePlaying) return;
     _isHandlingCompletion = true;
     final gen = _queueGeneration;
     try {
@@ -802,9 +852,9 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
         if (nextQueueIndex < state.nativeIndexOffset + _playlist.length) {
           final targetNative = nextQueueIndex - state.nativeIndexOffset;
           await player.seek(Duration.zero, index: targetNative);
-          final session = await AudioSession.instance;
-          await session.setActive(true);
-          player.play();
+          if (!isClosed && gen == _queueGeneration && _shouldBePlaying) {
+            unawaited(player.play());
+          }
         } else {
           add(AudioPlayQueue(activeQueue, startIndex: nextQueueIndex));
         }
@@ -839,7 +889,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
           // ignore: deprecated_member_use
           await _playlist.removeRange(currNative + 1, _playlist.length);
         }
-        _preloadNext(currIdx + 1, queueOverride: newQueue);
+        _preloadNext(currIdx + 1);
       }
     }
   }
@@ -897,141 +947,93 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     if (_playlist.length > currNative + 1) {
       // ignore: deprecated_member_use
       await _playlist.removeRange(currNative + 1, _playlist.length);
-      final liveCurr = _currentQueueIndex();
-      if (liveCurr >= 0) {
-        _preloadNext(liveCurr + 1, queueOverride: updated);
-      }
+    }
+    if (!isClosed && identical(state.queue, updated)) {
+      _preloadNext(_currentQueueIndex() + 1);
     }
   }
 
-  Future<bool> _addTrackToPlaylist(
-    int index,
-    List<Map<String, String>> currentQueue, {
-    required int generation,
-    // ignore: deprecated_member_use
-    required ConcatenatingAudioSource targetPlaylist,
-  }) async {
-    if (isClosed ||
-        generation != _queueGeneration ||
-        !identical(targetPlaylist, _playlist) ||
-        index >= currentQueue.length) {
-      return false;
+  Future<void> _preloadNext(int nextIndex) async {
+    if (isClosed || !_sourceReady || state.isFetchingStream || nextIndex < 1) {
+      return;
     }
+    final gen = _queueGeneration;
+    final ticket = ++_preloadTicket;
+    final playlist = _playlist;
+    final queue = state.queue;
+    final offset = state.nativeIndexOffset;
+    bool current() => !isClosed && gen == _queueGeneration &&
+        ticket == _preloadTicket && identical(playlist, _playlist) &&
+        identical(queue, state.queue);
 
-    final track = currentQueue[index];
-    var audioSource = await _createAudioSource(track);
-    audioSource ??= await _createAudioSource(track, forceRefresh: true);
-    if (isClosed ||
-        generation != _queueGeneration ||
-        !identical(targetPlaylist, _playlist)) {
-      return false;
+    // Radio and existing queue entries are independent. A slow recommendation
+    // request must never delay the track immediately after the current one.
+    if (nextIndex + 2 >= queue.length) {
+      unawaited(_checkAndLoadRadio(baseQueue: queue));
     }
-    if (audioSource != null) {
-      // ignore: deprecated_member_use
-      await targetPlaylist.add(audioSource);
-      return true;
-    }
-    return false;
-  }
-
-  Future<void> _preloadNext(
-    int nextIndexBase, {
-    List<Map<String, String>>? queueOverride,
-    int? generation,
-  }) async {
-    final gen = generation ?? _queueGeneration;
-    final targetPlaylist = _playlist;
-    if (_isPreloading || isClosed || gen != _queueGeneration) return;
-    _isPreloading = true;
+    final start = offset + playlist.length;
+    final end = (nextIndex + 3).clamp(0, queue.length);
+    if (start >= end) return;
+    final sources = [for (int i = start; i < end; i++) _createAudioSource(queue[i], preload: true)];
     try {
-      var activeQueue = queueOverride ?? state.queue;
-
-      // Check if we are nearing the end of the explicit queue dynamically.
-      if (nextIndexBase + 2 >= activeQueue.length) {
-        activeQueue = await _checkAndLoadRadio(baseQueue: activeQueue);
+      for (var i = 0; i < sources.length; i++) {
+        final source = (await sources[i]).source;
+        if (!current() || source == null || offset + playlist.length != start + i) {
+          return;
+        }
+        // Append in order as each resolves, without waiting for the slowest.
+        await playlist.add(source);
       }
-
-      if (isClosed ||
-          gen != _queueGeneration ||
-          !identical(targetPlaylist, _playlist)) {
-        return;
-      }
-
-      // Keep up to 3 upcoming tracks queued in _playlist without breaking early
-      // when _playlist already contains prefetched tracks ahead of nextIndexBase.
-      var nextToAppend = state.nativeIndexOffset + targetPlaylist.length;
-      while (!isClosed &&
-          gen == _queueGeneration &&
-          identical(targetPlaylist, _playlist) &&
-          nextToAppend < activeQueue.length &&
-          nextToAppend < nextIndexBase + 3) {
-        final added = await _addTrackToPlaylist(
-          nextToAppend,
-          activeQueue,
-          generation: gen,
-          targetPlaylist: targetPlaylist,
-        );
-        if (!added) break;
-        nextToAppend = state.nativeIndexOffset + targetPlaylist.length;
-      }
-    } finally {
-      _isPreloading = false;
+    } catch (e) {
+      if (current()) debugPrint('Could not preload queue: $e');
     }
   }
 
   Future<List<Map<String, String>>> _checkAndLoadRadio({
-    List<Map<String, String>>? baseQueue,
-    Map<String, String>? overrideSeed,
-  }) async {
-    final activeQueue = baseQueue ?? state.queue;
-    if (activeQueue.isEmpty) return activeQueue;
-
-    final seedTrack = overrideSeed ?? activeQueue.last;
-    final videoId = seedTrack['videoId'];
-    if (videoId == null || videoId.isEmpty) return activeQueue;
-
-    final seedIds = <String>[videoId];
-    final enjoyedId = _lastEnjoyedTrack?['videoId'];
-    if (enjoyedId != null && enjoyedId.isNotEmpty && enjoyedId != videoId) {
-      seedIds.add(enjoyedId);
+    required List<Map<String, String>> baseQueue,
+  }) {
+    final gen = _queueGeneration;
+    if (_pendingRadio != null && gen == _radioGeneration && identical(baseQueue, _radioBase)) {
+      return _pendingRadio!;
     }
-    final activeIds = activeQueue
-        .map((e) => e['videoId'] ?? '')
-        .where((id) => id.isNotEmpty)
-        .toSet();
+    _radioBase = baseQueue;
+    _radioGeneration = gen;
+    return _pendingRadio = _extendRadio(baseQueue, gen).whenComplete(() {
+      if (gen == _radioGeneration && identical(baseQueue, _radioBase)) {
+        _pendingRadio = null;
+        _radioBase = null;
+      }
+    });
+  }
 
+  Future<List<Map<String, String>>> _extendRadio(
+    List<Map<String, String>> queue, int gen,
+  ) async {
+    if (queue.isEmpty) return queue;
+    final seed = queue.last;
+    final seedId = seed['videoId'] ?? '';
+    if (seedId.isEmpty) return queue;
+    final enjoyedId = _lastEnjoyedTrack?['videoId'] ?? '';
+    final activeIds = queue.map((t) => t['videoId'] ?? '').toSet();
     try {
-      final recommendedTracks =
-          await RecommenderService.instance.getRecommendations(
-        seedIds,
-        currentArtist: seedTrack['artist'] ?? state.currentTrack?['artist'],
+      final tracks = await RecommenderService.instance.getRecommendations(
+        [seedId, if (enjoyedId.isNotEmpty && enjoyedId != seedId) enjoyedId],
+        currentArtist: seed['artist'],
+        seedTitle: seed['title'],
         excludeIds: activeIds,
         limit: 16,
       );
-      if (recommendedTracks.isNotEmpty) {
-        final newTracks = recommendedTracks
-            .where((t) => !activeIds.contains(t['videoId']))
-            .toList();
-
-        if (newTracks.isNotEmpty) {
-          final updatedQueue = List<Map<String, String>>.from(activeQueue)
-            ..addAll(newTracks.take(12));
-          if (!isClosed) {
-            _internalEmitQueueUpdate(updatedQueue);
-          }
-          return updatedQueue;
-        }
+      if (isClosed || gen != _queueGeneration || !identical(queue, state.queue)) {
+        return state.queue;
+      }
+      if (tracks.isNotEmpty) {
+        final updated = [...queue, ...tracks.take(12)];
+        add(AudioUpdateQueue(updated, queue, gen));
+        return updated;
       }
     } catch (e) {
-      debugPrint("Autoplay fetch error: $e");
+      debugPrint('Autoplay fetch error: $e');
     }
-    return activeQueue;
-  }
-
-  // A helper method if we need to emit explicitly from inside an async background op safely.
-  // Note: standard BLoC says all emits must be from on<Event>, so we should properly add an event.
-  // Let's refactor this slightly by just appending to the state using a custom event.
-  void _internalEmitQueueUpdate(List<Map<String, String>> newQueue) {
-    add(AudioUpdateQueue(newQueue));
+    return state.queue;
   }
 }

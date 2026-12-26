@@ -358,6 +358,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
                         final isBusy = audioState.isFetchingStream;
 
                         return InkWell(
+                          onTapDown: (_) => context.read<AudioBloc>().prepareTrack(track),
                           onTap: () =>
                               SharedUI.playFromList(context, songs, index),
                           onLongPress: () =>

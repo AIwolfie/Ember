@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import concurrent.futures
 import html
 import logging
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
+import requests
+from requests.adapters import HTTPAdapter
 from ytmusicapi import YTMusic
 
 try:
@@ -15,6 +19,38 @@ except ImportError:
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+_MOOD_CATS_LOCK = threading.Lock()
+_MOOD_CATS_CACHE: Optional[tuple[float, Dict[str, Any]]] = None
+_MOOD_CATS_TTL_S = 6 * 3600
+
+_LRCLIB_SESSION: Optional[requests.Session] = None
+_LRCLIB_LOCK = threading.Lock()
+
+
+class _TimeoutSession(requests.Session):
+    """requests.Session that enforces a default socket timeout on every call."""
+
+    def __init__(self, timeout: float = 10.0) -> None:
+        super().__init__()
+        self._default_timeout = timeout
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        self.mount("https://", adapter)
+        self.mount("http://", adapter)
+
+    def request(self, method: Any, url: Any, *args: Any, **kwargs: Any) -> requests.Response:
+        kwargs.setdefault("timeout", self._default_timeout)
+        return super().request(method, url, *args, **kwargs)
+
+
+def _get_lrclib_session() -> requests.Session:
+    global _LRCLIB_SESSION
+    with _LRCLIB_LOCK:
+        if _LRCLIB_SESSION is None:
+            sess = _TimeoutSession(timeout=5.0)
+            sess.headers.update({"User-Agent": "EmberMusic/1.0"})
+            _LRCLIB_SESSION = sess
+        return _LRCLIB_SESSION
 
 _VALID_FILTERS = {
     "albums", "artists", "playlists", "community_playlists",
@@ -105,18 +141,25 @@ def _artwork_url(item: Dict[str, Any]) -> str:
 class CatalogSource:
     """Wraps the guest (no-login) YouTube Music client with resilient retries."""
 
-    def __init__(self) -> None:
-        self.api = YTMusic()
+    def __init__(self, *, interactive: bool = False) -> None:
+        self._interactive = interactive
+        self._session = _TimeoutSession(timeout=3.5 if interactive else 10.0)
+        self.api = YTMusic(requests_session=self._session)
         log.info("catalogue client ready")
+
+    def warmup(self) -> None:
+        # YTMusic sets these lazily. Prime the session on its actual worker
+        # so the first keystroke need not wait for the guest header request.
+        _ = self.api.base_headers
 
     # ------------------------------------------------------------------ reads
     def search(self, query: str, filter_type: Optional[str] = None, limit: int = 20) -> List[Song]:
-        """Free-text song search with exponential backoff.
+        """Free-text song search with fast retry.
 
         Raises on persistent transport failure so the UI can notify the user.
         """
         query = (query or "").strip()
-        if not query:
+        if not query or limit <= 0:
             return []
 
         f = filter_type.strip().lower() if isinstance(filter_type, str) else ""
@@ -128,16 +171,21 @@ class CatalogSource:
 
         raw_results = _with_retry(
             _do_search,
-            max_attempts=3,
-            base_delay=0.5,
+            # A retry on an obsolete prefix can block the final query.
+            max_attempts=1 if getattr(self, "_interactive", False) else 2,
+            base_delay=0.25,
             operation_name=f"search({query!r})",
         )
 
         found: List[Song] = []
+        seen = set()
         for item in raw_results:
             song = self._build(item, duration_key="duration")
-            if song is not None:
+            if song and song.video_id and song.video_id not in seen:
+                seen.add(song.video_id)
                 found.append(song)
+                if len(found) >= limit:
+                    break
 
         log.info("search %r -> %d track(s)", query, len(found))
         return found
@@ -154,7 +202,7 @@ class CatalogSource:
             watch = _with_retry(
                 _do_watch,
                 max_attempts=2,
-                base_delay=0.6,
+                base_delay=0.25,
                 operation_name=f"radio({seed_id})",
             )
         except Exception as exc:  # noqa: BLE001 - network surface
@@ -180,7 +228,7 @@ class CatalogSource:
             watch = _with_retry(
                 lambda: self.api.get_watch_playlist(videoId=seed_id, limit=10),
                 max_attempts=2,
-                base_delay=0.5,
+                base_delay=0.25,
                 operation_name=f"watch_related({seed_id})",
             )
             related_id = watch.get("related")
@@ -189,7 +237,7 @@ class CatalogSource:
             shelves = _with_retry(
                 lambda: self.api.get_song_related(related_id),
                 max_attempts=2,
-                base_delay=0.5,
+                base_delay=0.25,
                 operation_name=f"song_related({related_id})",
             )
         except Exception as exc:
@@ -254,12 +302,25 @@ class CatalogSource:
         }
         target = alias_map.get(mood_clean.lower(), mood_clean.lower())
         try:
-            cats = _with_retry(
-                lambda: self.api.get_mood_categories(),
-                max_attempts=2,
-                base_delay=0.5,
-                operation_name="mood_categories",
-            )
+            global _MOOD_CATS_CACHE
+            cats: Optional[Dict[str, Any]] = None
+            now_mono = time.monotonic()
+            with _MOOD_CATS_LOCK:
+                if _MOOD_CATS_CACHE is not None:
+                    ts, cached_cats = _MOOD_CATS_CACHE
+                    if now_mono - ts < _MOOD_CATS_TTL_S:
+                        cats = cached_cats
+            if cats is None:
+                cats = _with_retry(
+                    lambda: self.api.get_mood_categories(),
+                    max_attempts=2,
+                    base_delay=0.25,
+                    operation_name="mood_categories",
+                )
+                if isinstance(cats, dict) and cats:
+                    with _MOOD_CATS_LOCK:
+                        _MOOD_CATS_CACHE = (now_mono, cats)
+
             matched_params = None
             for entries in (cats or {}).values():
                 for entry in entries or []:
@@ -274,7 +335,7 @@ class CatalogSource:
                 playlists = _with_retry(
                     lambda: self.api.get_mood_playlists(matched_params),
                     max_attempts=2,
-                    base_delay=0.5,
+                    base_delay=0.25,
                     operation_name=f"mood_playlists({mood_clean})",
                 )
                 import random
@@ -283,35 +344,48 @@ class CatalogSource:
                     pool = valid_pls[: min(5, len(valid_pls))]
                     sample_count = min(2, len(pool))
                     picked_pls = random.sample(pool, sample_count)
-                    per_pl_songs: List[List[Song]] = []
-                    seen = set()
-                    for picked in picked_pls:
+
+                    def _fetch_mood_pl(picked: Dict[str, Any]) -> List[Song]:
                         try:
                             pl_data = _with_retry(
                                 lambda pid=picked["playlistId"]: self.api.get_playlist(pid, limit=limit),
                                 max_attempts=2,
-                                base_delay=0.5,
+                                base_delay=0.25,
                                 operation_name=f"mood_playlist({picked['playlistId']})",
                             )
-                            pl_songs: List[Song] = []
+                            out: List[Song] = []
                             for item in (pl_data or {}).get("tracks") or []:
                                 song = self._build(item)
-                                if song and song.video_id and song.video_id not in seen:
-                                    seen.add(song.video_id)
-                                    pl_songs.append(song)
-                            if pl_songs:
-                                per_pl_songs.append(pl_songs)
+                                if song and song.video_id:
+                                    out.append(song)
+                            return out
                         except Exception as inner_exc:
                             log.warning("mood playlist %s fetch failed: %s", picked.get("playlistId"), inner_exc)
+                            return []
 
+                    per_pl_songs: List[List[Song]] = []
+                    if len(picked_pls) == 1:
+                        res = _fetch_mood_pl(picked_pls[0])
+                        if res:
+                            per_pl_songs.append(res)
+                    else:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=len(picked_pls)) as pool_exec:
+                            for pl_songs in pool_exec.map(_fetch_mood_pl, picked_pls):
+                                if pl_songs:
+                                    per_pl_songs.append(pl_songs)
+
+                    seen = set()
                     songs: List[Song] = []
                     idx = 0
                     while len(songs) < limit and any(idx < len(lst) for lst in per_pl_songs):
                         for lst in per_pl_songs:
                             if idx < len(lst):
-                                songs.append(lst[idx])
-                                if len(songs) >= limit:
-                                    break
+                                candidate = lst[idx]
+                                if candidate.video_id not in seen:
+                                    seen.add(candidate.video_id)
+                                    songs.append(candidate)
+                                    if len(songs) >= limit:
+                                        break
                         idx += 1
                     if songs:
                         return songs[:limit]
@@ -377,9 +451,9 @@ class CatalogSource:
             return f"[{minutes:02d}:{seconds:02d}.{centis:02d}]"
 
         def _fetch_json(url: str) -> object:
-            req = urllib.request.Request(url, headers={"User-Agent": "EmberMusic/1.0"})
-            with urllib.request.urlopen(req, timeout=5) as response:
-                return json.loads(response.read().decode("utf-8"))
+            resp = _get_lrclib_session().get(url, timeout=5)
+            resp.raise_for_status()
+            return resp.json()
 
         def _pick_lrclib(entries: list, target_sec: Optional[int]) -> tuple[Optional[str], Optional[str]]:
             best_synced: Optional[str] = None
@@ -515,7 +589,7 @@ class CatalogSource:
             raw = _with_retry(
                 _do_home,
                 max_attempts=2,
-                base_delay=0.6,
+                base_delay=0.25,
                 operation_name="get_home",
             )
         except Exception as exc:
@@ -619,6 +693,8 @@ class CatalogSource:
                 pass
                 
         def _do_get() -> Dict[str, Any]:
+            if identifier.startswith("MPRE"):
+                return self.api.get_album(identifier)
             return self.api.get_playlist(playlistId=identifier, limit=300)
             
         try:
@@ -697,30 +773,41 @@ class CatalogSource:
         if not isinstance(item, dict):
             return None
             
-        result_type = item.get("resultType") or "song"
-        category = str(item.get("category", "")).lower()
-        if "artist" in category or "profiles" in category:
-            result_type = "artist"
-        elif "playlist" in category or "albums" in category:
-            result_type = "playlist"
-            
-        video_id = item.get("videoId")
+        result_type = str(item.get("resultType") or item.get("type") or "").lower()
+        category = str(item.get("category") or "").lower()
+        video_id = str(item.get("videoId") or "").strip()
         browse_id = item.get("browseId")
-        
-        if not browse_id and result_type == "artist":
-            artists = item.get("artists")
-            if isinstance(artists, list) and len(artists) > 0 and isinstance(artists[0], dict):
-                browse_id = artists[0].get("id")
+        if result_type == "profile" or "artist" in category or "profiles" in category:
+            result_type = "artist"
+        elif "playlist" in category or result_type.endswith("playlist"):
+            result_type = "playlist"
+        elif "album" in category:
+            result_type = "album"
+        elif not result_type:
+            if video_id:
+                result_type = "song"
+            elif item.get("playlistId"):
+                result_type = "playlist"
+            elif browse_id and str(browse_id).startswith("MPRE"):
+                result_type = "album"
+            elif browse_id and str(browse_id).startswith("UC"):
+                result_type = "artist"
+            elif browse_id and str(browse_id).startswith("VL"):
+                result_type = "playlist"
 
-        if not video_id:
-            if browse_id:
-                video_id = browse_id
-                if not item.get("resultType"):
-                    if "artist" in category or "profiles" in category: result_type = "artist"
-                    elif "playlist" in category or "albums" in category: result_type = "playlist"
-            else:
-                return None
-                
+        # A browse identifier opens a page and cannot be sent to the player.
+        if result_type == "artist":
+            artists = item.get("artists")
+            if not browse_id and isinstance(artists, list) and artists and isinstance(artists[0], dict):
+                browse_id = artists[0].get("id")
+            video_id = browse_id or video_id
+        elif result_type in ("playlist", "album"):
+            video_id = item.get("playlistId") or browse_id or video_id
+        elif result_type not in ("song", "video"):
+            return None
+        if not video_id or not str(video_id).strip():
+            return None
+
         raw_dur = item.get(duration_key)
         if raw_dur is None:
             raw_dur = item.get("duration") or item.get("length") or ""

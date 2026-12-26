@@ -21,16 +21,24 @@ class HomeLoaded extends HomeState {
   final List<Map<String, dynamic>> sections;
   final String? activeMood;
   final bool isColdStart;
+  final bool isRefreshing;
   final String? refreshError;
   const HomeLoaded(
     this.sections, {
     this.activeMood,
     this.isColdStart = false,
+    this.isRefreshing = false,
     this.refreshError,
   });
 
   @override
-  List<Object?> get props => [sections, activeMood, isColdStart, refreshError];
+  List<Object?> get props => [
+        sections,
+        activeMood,
+        isColdStart,
+        isRefreshing,
+        refreshError,
+      ];
 }
 
 class HomeError extends HomeState {

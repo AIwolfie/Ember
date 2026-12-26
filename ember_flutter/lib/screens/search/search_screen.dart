@@ -1,5 +1,6 @@
+import 'dart:async';
+
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:easy_debounce/easy_debounce.dart';
 import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
 import 'package:ember_flutter/blocs/audio/audio_state.dart';
 import 'package:flutter/material.dart';
@@ -9,16 +10,19 @@ import 'package:shimmer/shimmer.dart';
 import 'package:ember_flutter/blocs/storage/storage_bloc.dart';
 import 'package:ember_flutter/blocs/storage/storage_event.dart';
 import 'package:ember_flutter/blocs/storage/storage_state.dart';
+import 'package:ember_flutter/screens/download/bloc/download_bloc.dart';
+import 'package:ember_flutter/screens/home/bloc/home_bloc.dart';
+import 'package:ember_flutter/screens/home/bloc/home_state.dart';
 import 'package:ember_flutter/services/python_service.dart';
 import 'package:ember_flutter/theme.dart';
-import 'package:ember_flutter/utils/result.dart';
 import 'package:ember_flutter/utils/search_algorithm.dart';
 import 'package:ember_flutter/widgets/shared_ui.dart';
 import 'package:ember_flutter/screens/artist/artist_screen.dart';
 import 'package:ember_flutter/screens/playlist/playlist_screen.dart';
 
 class SearchScreen extends StatefulWidget {
-  const SearchScreen({super.key});
+  final FocusNode? focusNode;
+  const SearchScreen({super.key, this.focusNode});
 
   @override
   State<SearchScreen> createState() => _SearchScreenState();
@@ -31,6 +35,17 @@ class _SearchScreenState extends State<SearchScreen> {
   bool _hasSearched = false;
   String _currentFilter = 'All';
   int _searchGen = 0;
+  Timer? _debounce;
+  Timer? _prepareTimer;
+  int _previousLength = 0;
+  int _activeSearches = 0;
+  Future<void> Function()? _waitingSearch;
+  StorageState? _indexedLibrary;
+  List<Map<String, dynamic>>? _indexedDownloads;
+  HomeState? _indexedHome;
+  late SearchIndex _libraryIndex;
+  SearchIndex _homeIndex = SearchIndex(const []);
+  String? _error;
 
   final List<String> _filters = [
     'All',
@@ -41,74 +56,135 @@ class _SearchScreenState extends State<SearchScreen> {
 
   @override
   void dispose() {
-    EasyDebounce.cancel('search-debounce');
+    _debounce?.cancel();
+    _prepareTimer?.cancel();
+    _waitingSearch = null;
     _searchController.dispose();
     super.dispose();
   }
 
-  Future<void> _performSearch(String query) async {
-    if (query.trim().isEmpty) return;
-    final gen = ++_searchGen;
-    context.read<StorageBloc>().add(StorageAddSearch(query));
-
-    setState(() {
-      _isLoading = true;
-      _hasSearched = true;
-      _results = [];
-    });
-
-    String? filterKey;
-    if (_currentFilter != 'All') {
-      filterKey = _currentFilter.toLowerCase();
+  List<Map<String, String>> _libraryMatches(String query, String? filter) {
+    final library = context.read<StorageBloc>().state;
+    final downloads = context.read<DownloadBloc?>()?.state.downloadedTracks;
+    if (!identical(_indexedLibrary?.favorites, library.favorites) ||
+        !identical(_indexedLibrary?.playHistory, library.playHistory) ||
+        !identical(_indexedLibrary?.playlists, library.playlists) ||
+        !identical(_indexedDownloads, downloads)) {
+      _indexedLibrary = library;
+      _indexedDownloads = downloads;
+      _libraryIndex = SearchIndex([
+        ...library.favorites,
+        ...library.playHistory,
+        ...?downloads?.map((d) => d['trackData']).whereType<Map<String, String>>(),
+        ...library.playlists.values.expand((tracks) => tracks),
+      ]);
     }
-
-    final result = await PythonService.search(
-      query.trim(),
-      filterType: filterKey,
-    );
-
-    if (!mounted || gen != _searchGen) return;
-
-    if (result is Success<List<Map<String, String>>>) {
-      setState(() {
-        final items = result.data.map((e) => Map<String, String>.from(e)).toList();
-        _results = SearchAlgorithm.optimizeResults(items, query);
-        _isLoading = false;
-      });
-    } else if (result is Failure<List<Map<String, String>>>) {
-      setState(() {
-        _results = [];
-        _isLoading = false;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(result.message),
-          backgroundColor: Colors.redAccent,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-    }
+    return _libraryIndex.matches(query, filterType: filter);
   }
 
-  void _onSearchChanged(String query) {
-    if (query.trim().isEmpty) {
-      _searchGen++;
-      EasyDebounce.cancel('search-debounce');
+  List<Map<String, String>> _previewMatches(String query, String? filter) {
+    final home = context.read<HomeBloc?>()?.state;
+    if (!identical(_indexedHome, home)) {
+      _indexedHome = home;
+      _homeIndex = SearchIndex([
+        if (home is HomeLoaded)
+          for (final section in home.sections)
+            for (final row in (section['tracks'] as List? ?? const []).whereType<Map>())
+              row.map((k,v) => MapEntry(k.toString(), v?.toString() ?? '')),
+      ]);
+    }
+    final recent = PythonService.recentSearchIndex;
+    return [
+      ...recent.matches(query, filterType: filter),
+      ..._homeIndex.matches(query, filterType: filter),
+    ];
+  }
+
+  void _performSearch(String query, {bool saveToHistory = true, bool debounce = false}) {
+    _debounce?.cancel();
+    _prepareTimer?.cancel();
+    _waitingSearch = null;
+    final gen = ++_searchGen;
+    final cleanQuery = query.trim();
+    final pasted = cleanQuery.length - _previousLength >= 3;
+    _previousLength = cleanQuery.length;
+    if (cleanQuery.isEmpty) {
       setState(() {
         _hasSearched = false;
         _isLoading = false;
         _results = [];
+        _error = null;
       });
       return;
     }
-    EasyDebounce.debounce(
-      'search-debounce',
-      const Duration(milliseconds: 420),
-      () => _performSearch(query),
-    );
+
+    final filter = _currentFilter == 'All' ? null : _currentFilter.toLowerCase();
+    final cached = PythonService.getCachedSearch(cleanQuery, filterType: filter);
+    final local = _libraryMatches(cleanQuery, filter);
+    final preview = cached == null ? _previewMatches(cleanQuery, filter) : const <Map<String, String>>[];
+
+    void showResults(List<Map<String, String>>? remote, {String? error}) {
+      if (!mounted || gen != _searchGen) return;
+      final matches = SearchAlgorithm.optimizeResults([...(remote ?? preview), ...local], cleanQuery);
+      if (saveToHistory && remote != null && matches.isNotEmpty) {
+        context.read<StorageBloc>().add(StorageAddSearch(cleanQuery));
+      }
+      setState(() {
+        _hasSearched = true;
+        _isLoading = remote == null && error == null;
+        _results = matches;
+        _error = error;
+      });
+      if (remote != null && matches.isNotEmpty && (saveToHistory || cleanQuery.length >= 3)) {
+        final top = matches.first;
+        if (top['type'] == 'song' || top['type'] == 'video') {
+          _prepareTimer = Timer(Duration(milliseconds: saveToHistory ? 0 : 140), () {
+            if (!mounted || gen != _searchGen) return;
+            unawaited(context.read<AudioBloc>().prepareTrack(top, speculative: true));
+          });
+        }
+      }
+    }
+
+    showResults(cached);
+    if (cached != null) return;
+    Future<void> fetch() async {
+      _activeSearches++;
+      try {
+        final result = await PythonService.search(
+          cleanQuery,
+          filterType: filter,
+          interactive: true,
+        );
+        showResults(result.data, error: result.error);
+      } finally {
+        _activeSearches--;
+        final next = _waitingSearch;
+        _waitingSearch = null;
+        if (mounted && next != null) unawaited(next());
+      }
+    }
+
+    void dispatch() {
+      // Android has two search workers. Keep only the latest waiting query
+      // here so a burst of prefixes can't fill a native FIFO queue.
+      if (_activeSearches < 2) {
+        unawaited(fetch());
+      } else {
+        _waitingSearch = fetch;
+      }
+    }
+
+    if (debounce && !pasted) {
+      final delay = cleanQuery.length < 3 ? 140 : 75;
+      _debounce = Timer(Duration(milliseconds: delay), dispatch);
+    } else {
+      dispatch();
+    }
   }
 
   void _handleResultTap(Map<String, String> track, String type) {
+    _prepareTimer?.cancel();
     FocusScope.of(context).unfocus();
     if (type == 'artist') {
       Navigator.push(
@@ -167,7 +243,7 @@ class _SearchScreenState extends State<SearchScreen> {
                     Expanded(
                       child: TextField(
                         controller: _searchController,
-                        autofocus: false,
+                        focusNode: widget.focusNode,
                         style: const TextStyle(
                           color: Colors.white,
                           fontSize: 16,
@@ -184,7 +260,7 @@ class _SearchScreenState extends State<SearchScreen> {
                           contentPadding: EdgeInsets.only(left: 20, bottom: 4),
                         ),
                         onSubmitted: _performSearch,
-                        onChanged: _onSearchChanged,
+                        onChanged: (q) => _performSearch(q, saveToHistory: false, debounce: true),
                       ),
                     ),
                     ValueListenableBuilder<TextEditingValue>(
@@ -211,7 +287,7 @@ class _SearchScreenState extends State<SearchScreen> {
                               ),
                               onPressed: () {
                                 _searchController.clear();
-                                _onSearchChanged('');
+                                _performSearch('');
                               },
                             ),
                           ],
@@ -241,11 +317,7 @@ class _SearchScreenState extends State<SearchScreen> {
                       onTap: () {
                         if (_currentFilter != filter) {
                           setState(() => _currentFilter = filter);
-                          EasyDebounce.debounce(
-                            'search-filter-debounce',
-                            const Duration(milliseconds: 300),
-                            () => _performSearch(_searchController.text),
-                          );
+                          _performSearch(_searchController.text, saveToHistory: false);
                         }
                       },
                       borderRadius: BorderRadius.circular(8),
@@ -342,7 +414,7 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Widget _buildMainContent() {
-    if (_isLoading) {
+    if (_isLoading && _results.isEmpty) {
       return _buildSearchSkeleton();
     }
 
@@ -350,6 +422,18 @@ class _SearchScreenState extends State<SearchScreen> {
       return _HistorySliver(
         searchController: _searchController,
         onSearch: _performSearch,
+      );
+    }
+
+    if (_results.isEmpty && _error != null) {
+      return Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text(_error!, textAlign: TextAlign.center),
+          TextButton(
+            onPressed: () => _performSearch(_searchController.text),
+            child: const Text('Retry'),
+          ),
+        ]),
       );
     }
 
@@ -384,11 +468,12 @@ class _SearchScreenState extends State<SearchScreen> {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Padding(
-                padding: EdgeInsets.fromLTRB(16, 24, 16, 12),
+              if (_isLoading) const LinearProgressIndicator(minHeight: 2),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 24, 16, 12),
                 child: Text(
-                  'Top result',
-                  style: TextStyle(
+                  _isLoading || _error != null ? 'Matching results' : 'Top result',
+                  style: const TextStyle(
                     color: Colors.white,
                     fontSize: 24,
                     fontWeight: FontWeight.w900,
@@ -405,7 +490,7 @@ class _SearchScreenState extends State<SearchScreen> {
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 32, 16, 12),
                   child: Text(
-                    type == 'artist' ? 'Top Songs' : 'More results',
+                    'More results',
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 22,
@@ -443,7 +528,17 @@ class _TopResultCard extends StatelessWidget {
     bool isArtist = type == 'artist';
     bool showPlayOverlay = type == 'song' || type == 'video' || type == 'album' || type == 'playlist';
 
+    final targetId = track['videoId'] ?? '';
     return BlocBuilder<AudioBloc, AudioState>(
+      buildWhen: (prev, curr) {
+        if (targetId.isEmpty) return false;
+        final prevActive = prev.currentTrack?['videoId'] == targetId;
+        final currActive = curr.currentTrack?['videoId'] == targetId;
+        if (!prevActive && !currActive) return false;
+        return prevActive != currActive ||
+            prev.playerState?.playing != curr.playerState?.playing ||
+            prev.isFetchingStream != curr.isFetchingStream;
+      },
       builder: (context, audioState) {
         final isActive = (type == 'song' || type == 'video') &&
             (track['videoId'] ?? '').isNotEmpty &&
@@ -456,6 +551,7 @@ class _TopResultCard extends StatelessWidget {
           child: Material(
             color: Colors.transparent,
             child: InkWell(
+              onTapDown: (_) => context.read<AudioBloc>().prepareTrack(track),
               onTap: () => onTap(track, type),
               borderRadius: BorderRadius.circular(20),
               highlightColor: Colors.white10,
@@ -601,7 +697,17 @@ class _StandardListItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     bool isArtist = type == 'artist';
+    final targetId = track['videoId'] ?? '';
     return BlocBuilder<AudioBloc, AudioState>(
+      buildWhen: (prev, curr) {
+        if (targetId.isEmpty) return false;
+        final prevActive = prev.currentTrack?['videoId'] == targetId;
+        final currActive = curr.currentTrack?['videoId'] == targetId;
+        if (!prevActive && !currActive) return false;
+        return prevActive != currActive ||
+            prev.playerState?.playing != curr.playerState?.playing ||
+            prev.isFetchingStream != curr.isFetchingStream;
+      },
       builder: (context, audioState) {
         final isActive = (type == 'song' || type == 'video') &&
             (track['videoId'] ?? '').isNotEmpty &&
@@ -610,6 +716,7 @@ class _StandardListItem extends StatelessWidget {
         final isBusy = audioState.isFetchingStream;
 
         return InkWell(
+          onTapDown: (_) => context.read<AudioBloc>().prepareTrack(track),
           onTap: () => onTap(track, type),
           onLongPress: (type == 'song' || type == 'video') ? () => SharedUI.showTrackOptions(context, track) : null,
           splashColor: Colors.white12,

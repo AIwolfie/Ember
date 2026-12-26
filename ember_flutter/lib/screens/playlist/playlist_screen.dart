@@ -64,7 +64,6 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
     final queue = shuffle ? (tracks.toList()..shuffle()) : tracks;
 
     context.read<AudioBloc>().add(AudioPlayQueue(queue, startIndex: 0));
-    context.read<StorageBloc>().add(StorageAddPlayHistory(queue.first));
   }
 
   @override
@@ -376,9 +375,6 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                                         .read<AudioBloc>()
                                         .add(AudioPlayQueue(tracks,
                                             startIndex: index));
-                                    context
-                                        .read<StorageBloc>()
-                                        .add(StorageAddPlayHistory(track));
                                   },
                                 );
                               },

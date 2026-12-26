@@ -65,9 +65,11 @@ class AudioDominantColorUpdated extends AudioEvent {
 
 class AudioUpdateQueue extends AudioEvent {
   final List<Map<String, String>> newQueue;
-  const AudioUpdateQueue(this.newQueue);
+  final List<Map<String, String>> baseQueue;
+  final int generation;
+  const AudioUpdateQueue(this.newQueue, this.baseQueue, this.generation);
   @override
-  List<Object?> get props => [newQueue];
+  List<Object?> get props => [newQueue, baseQueue, generation];
 }
 
 class AudioPlayNext extends AudioEvent {

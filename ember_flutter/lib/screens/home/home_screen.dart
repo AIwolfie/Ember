@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
 import 'package:ember_flutter/widgets/shared_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -66,11 +67,22 @@ class HomeScreen extends StatelessWidget {
         return BlocConsumer<HomeBloc, HomeState>(
           listenWhen: (previous, current) =>
               current is HomeLoaded &&
-              current.refreshError != null &&
               (previous is! HomeLoaded ||
-                  previous.refreshError != current.refreshError),
+                  (current.refreshError != null && previous.refreshError != current.refreshError)),
           listener: (context, state) {
-            if (state is HomeLoaded && state.refreshError != null) {
+            if (state is! HomeLoaded) return;
+            if (state.refreshError == null && state.sections.isNotEmpty) {
+              final audio = context.read<AudioBloc>();
+              final tracks = state.sections.first['tracks'] as List?;
+              if (tracks != null && tracks.isNotEmpty && tracks.first is Map &&
+                  audio.state.queue.isEmpty) {
+                final first = (tracks.first as Map).map(
+                  (k, v) => MapEntry(k.toString(), v?.toString() ?? ''),
+                );
+                unawaited(audio.prepareTrack(first, speculative: true));
+              }
+            }
+            if (state.refreshError != null) {
               ScaffoldMessenger.of(context)
                 ..hideCurrentSnackBar()
                 ..showSnackBar(
@@ -210,33 +222,46 @@ class HomeScreen extends StatelessWidget {
               return SafeArea(
                 bottom: false,
                 top: false,
-                child: RefreshIndicator(
-                  color: Colors.black,
-                  backgroundColor: Colors.white,
-                  onRefresh: () =>
-                      _handleRefresh(context, mood: state.activeMood),
-                  child: ListView.builder(
-                    physics: const AlwaysScrollableScrollPhysics(
-                      parent: ClampingScrollPhysics(),
-                    ),
-                    padding: const EdgeInsets.only(bottom: 132, top: 4),
-                    itemCount: sections.length + 1,
-                    itemBuilder: (context, idx) {
-                      if (idx == 0) {
-                        return Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            _buildMoodChips(context, state.activeMood),
-                            if (state.isColdStart && state.activeMood == null)
-                              _buildWelcomeBanner(),
-                          ],
-                        );
-                      }
+                child: Column(
+                  children: [
+                    if (state.isRefreshing)
+                      LinearProgressIndicator(
+                        minHeight: 2,
+                        color: YTColors.primary,
+                        backgroundColor: Colors.white10,
+                      ),
+                    Expanded(
+                      child: RefreshIndicator(
+                        color: Colors.black,
+                        backgroundColor: Colors.white,
+                        onRefresh: () =>
+                            _handleRefresh(context, mood: state.activeMood),
+                        child: ListView.builder(
+                          physics: const AlwaysScrollableScrollPhysics(
+                            parent: ClampingScrollPhysics(),
+                          ),
+                          padding: const EdgeInsets.only(bottom: 132, top: 4),
+                          itemCount: sections.length + 1,
+                          itemBuilder: (context, idx) {
+                            if (idx == 0) {
+                              return Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  _buildMoodChips(context, state.activeMood),
+                                  if (state.isColdStart &&
+                                      state.activeMood == null)
+                                    _buildWelcomeBanner(),
+                                ],
+                              );
+                            }
 
-                      final section = sections[idx - 1];
-                      return _buildSection(context, section);
-                    },
-                  ),
+                            final section = sections[idx - 1];
+                            return _buildSection(context, section);
+                          },
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               );
             }

@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ember_flutter/services/python_service.dart';
 import 'package:ember_flutter/services/recommender_service.dart';
 import 'package:ember_flutter/utils/search_algorithm.dart';
 
@@ -89,6 +90,11 @@ void main() {
       expect(out[0]['videoId'], 's2');
       expect(out[1]['videoId'], 'a1');
       expect(out.length, 3);
+    });
+
+    test('PythonService synchronous cache helpers return null on miss', () {
+      expect(PythonService.getCachedSearch('nonexistent_query'), isNull);
+      expect(PythonService.getCachedStreamUrlSync('nonexistent_id'), isNull);
     });
   });
 }

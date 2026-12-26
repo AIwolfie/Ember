@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:ember_flutter/services/database_service.dart';
@@ -98,10 +99,11 @@ class AiRecommendationService {
       await recommender.initializeAffinities();
       final topArtists = recommender.getTopArtistNames(limit: 3);
       final hint = _moodSearchHint(mood);
+      final smartSeeds = await recommender.selectSmartSeeds(maxSeeds: 2);
 
-      // 2. Parallel Candidate Generation: curated YTMusic mood playlists + taste-anchored queries
-      final futures = <Future<Result<List<Map<String, String>>>>>[
-        PythonService.moodMix(mood, limit: 24),
+      // 2. Parallel Candidate Generation: curated YTMusic mood playlists + taste queries + seed radio
+      final candidateFutures = <Future<Result<List<Map<String, String>>>>>[
+        PythonService.moodMix(mood, limit: 24, forceRefresh: forceRefresh),
         PythonService.search('$mood $hint', filterType: 'songs'),
         ...topArtists.take(2).map(
               (artist) =>
@@ -109,26 +111,19 @@ class AiRecommendationService {
             ),
       ];
 
-      final results = await Future.wait(futures);
-      final sourceLists = <List<Map<String, String>>>[];
-      for (final res in results) {
-        if (res is Success<List<Map<String, String>>> && res.data.isNotEmpty) {
-          sourceLists.add(res.data);
-        }
-      }
+      final tasteFuture = smartSeeds.isNotEmpty
+          ? recommender.getRecommendations(
+              smartSeeds,
+              limit: 12,
+              includeRelatedGraph: false,
+              forHome: true,
+            )
+          : Future.value(const <Map<String, String>>[]);
 
-      // 3. Also pull smart-seeded personalized tracks to weave familiar taste in
-      final smartSeeds = await recommender.selectSmartSeeds(maxSeeds: 3);
-      if (smartSeeds.isNotEmpty) {
-        final tasteRecs = await recommender.getRecommendations(
-          smartSeeds,
-          limit: 12,
-          forHome: true,
-        );
-        if (tasteRecs.isNotEmpty) {
-          sourceLists.add(tasteRecs);
-        }
-      }
+      final sourceLists = await RecommenderService.collectSources([
+        ...candidateFutures,
+        tasteFuture.then<Result<List<Map<String, String>>>>((tracks) => Success(tracks)),
+      ]);
 
       final rankedMain = recommender.rankAndFilterCandidates(
         sourceLists: sourceLists,
@@ -159,14 +154,16 @@ class AiRecommendationService {
           reason: artistHighlight,
         );
 
-        await db.setCache(
-          cacheKey,
-          jsonEncode({
-            'timestamp': DateTime.now().millisecondsSinceEpoch,
-            'songs': responseObj.songs,
-            'discovery': responseObj.discoverySongs,
-            'reason': responseObj.reason,
-          }),
+        unawaited(
+          db.setCache(
+            cacheKey,
+            jsonEncode({
+              'timestamp': DateTime.now().millisecondsSinceEpoch,
+              'songs': responseObj.songs,
+              'discovery': responseObj.discoverySongs,
+              'reason': responseObj.reason,
+            }),
+          ),
         );
         return responseObj;
       }
