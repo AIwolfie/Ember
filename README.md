@@ -35,13 +35,13 @@
   <tr>
     <td align="center" style="border: none; padding: 14px;">
       <p><strong>Compact Desk Ribbon</strong></p>
-      <img src="ember1.png" alt="Ember ribbon" width="460" style="border-radius: 14px; box-shadow: 0 12px 30px rgba(0,0,0,0.5);"/>
+      <img src="docs/ember1.png" alt="Ember ribbon" width="460" style="border-radius: 14px; box-shadow: 0 12px 30px rgba(0,0,0,0.5);"/>
       <br/>
       <sub><em>Tucks neatly above your code, terminal, or browser without stealing focus</em></sub>
     </td>
     <td align="center" style="border: none; padding: 14px;">
       <p><strong>Expanded Studio Panel</strong></p>
-      <img src="ember2.png" alt="Ember expanded player" width="460" style="border-radius: 14px; box-shadow: 0 12px 30px rgba(0,0,0,0.5);"/>
+      <img src="docs/ember2.png" alt="Ember expanded player" width="460" style="border-radius: 14px; box-shadow: 0 12px 30px rgba(0,0,0,0.5);"/>
       <br/>
       <sub><em>Full queue management, live lyrics, vinyl mechanics & theme selection</em></sub>
     </td>
@@ -138,7 +138,7 @@ Zero setup required — grab the binary for your platform and enjoy:
 ```bat
 # 1. Clone the repository
 git clone https://github.com/AIwolfie/Ember.git
-cd Ember
+cd Ember\pc
 
 # 2. Automated setup
 install.bat
@@ -154,7 +154,7 @@ launch.bat
 
 ```bash
 # 1. Navigate to the flutter project
-cd ember_flutter
+cd mobile
 
 # 2. Fetch dependencies
 flutter pub get
@@ -170,9 +170,10 @@ flutter run
 Want to compile the desktop `.exe` yourself? A 1-click build script is included:
 
 ```bat
+cd pc
 build_exe.bat
 ```
-This automatically compiles `ember.spec` using PyInstaller and outputs the portable binary to `dist/Ember.exe`.
+The build script installs the dependencies and uses PyInstaller to create `pc/dist/Ember.exe`.
 
 <br/>
 
@@ -181,7 +182,7 @@ This automatically compiles `ember.spec` using PyInstaller and outputs the porta
 To package your own release APK:
 
 ```bash
-cd ember_flutter
+cd mobile
 flutter pub get
 flutter build apk --release
 ```
@@ -224,39 +225,44 @@ Control your soundtrack from inside any application, IDE, or full-screen game:
 
 ## 🏛️ &nbsp; Architecture & Engineering
 
+The Windows player lives in [pc](pc/) and the Flutter app in [mobile](mobile/). Android uses the catalog and stream resolver in [pc/ember](pc/ember/) through Chaquopy.
+
 ```
 Ember/
-├── ember/
-│   ├── app.py             → Application lifecycle, rotating logs, hotkey hooks
-│   ├── cache.py           → Persistent LRU audio byte-stream disk cache (500MB cap)
-│   ├── catalog.py         → YouTube Music guest API with exponential backoff
-│   ├── config.py          → Palette tokens, geometry constants, design tunables
-│   ├── discord_rpc.py     → Discord Rich Presence integration
-│   ├── exporter.py        → 1-click offline FLAC / M4A exporter & ID3 tagger
-│   ├── icons.py           → FontAwesome 6 vector icons with dynamic tinting
-│   ├── importer.py        → Universal YouTube & Spotify playlist importer
-│   ├── jobs.py            → Asynchronous QRunnable workers with isolated thread pools
-│   ├── lyrics.py          → LRCLIB lyrics resolution & timestamp parser
-│   ├── models.py          → Song dataclass & serialization contracts
-│   ├── panel.py           → Floating surface, ribbon, tabs, playlists & waveform
-│   ├── player.py          → PlaybackCore, queue manager & auto-recovery engine
-│   ├── scrobbler.py       → ListenBrainz & Last.fm scrobble engine
-│   ├── settings_dialog.py → Preferences modal, hotkey binder & device switcher
-│   ├── smtc.py            → Native Windows System Media Transport Controls
-│   ├── storage.py         → SQLite engine for playlists, favorites & history
-│   ├── stream.py          → Direct audio stream extraction with yt-dlp
-│   ├── theme.py           → Dynamic Qt stylesheets compiled with string.Template
-│   ├── toast.py           → Non-intrusive floating desktop notification toast
-│   ├── tray.py            → System tray icon & single-instance lock guard
-│   └── utils.py           → Formatters, clock helpers, and text elision
-├── tests/                 → Automated pytest suite (89 tests passing)
-├── build_exe.bat          → 1-click standalone Windows .exe compiler
-├── ember.ico              → Official multi-resolution Ember application icon
-├── ember.spec             → PyInstaller standalone release specification
-├── install.bat            → Automated Windows environment installer
-├── launch.bat             → Clean silent application launcher
-├── launch_debug.bat       → Diagnostic console launcher
-├── requirements.txt       → Pinned dependency specifications
+├── mobile/                → Flutter application and Android build
+├── docs/                  → Documentation and screenshots
+├── pc/
+│   ├── ember/
+│   │   ├── app.py             → Application lifecycle, rotating logs, hotkey hooks
+│   │   ├── cache.py           → Persistent LRU audio byte-stream disk cache (500MB cap)
+│   │   ├── catalog.py         → YouTube Music guest API with exponential backoff
+│   │   ├── config.py          → Palette tokens, geometry constants, design tunables
+│   │   ├── discord_rpc.py     → Discord Rich Presence integration
+│   │   ├── exporter.py        → 1-click offline FLAC / M4A exporter & ID3 tagger
+│   │   ├── icons.py           → FontAwesome 6 vector icons with dynamic tinting
+│   │   ├── importer.py        → Universal YouTube & Spotify playlist importer
+│   │   ├── jobs.py            → Asynchronous QRunnable workers with isolated thread pools
+│   │   ├── lyrics.py          → LRCLIB lyrics resolution & timestamp parser
+│   │   ├── models.py          → Song dataclass & serialization contracts
+│   │   ├── panel.py           → Floating surface, ribbon, tabs, playlists & waveform
+│   │   ├── player.py          → PlaybackCore, queue manager & auto-recovery engine
+│   │   ├── scrobbler.py       → ListenBrainz & Last.fm scrobble engine
+│   │   ├── settings_dialog.py → Preferences modal, hotkey binder & device switcher
+│   │   ├── smtc.py            → Native Windows System Media Transport Controls
+│   │   ├── storage.py         → SQLite engine for playlists, favorites & history
+│   │   ├── stream.py          → Direct audio stream extraction with yt-dlp
+│   │   ├── theme.py           → Dynamic Qt stylesheets compiled with string.Template
+│   │   ├── toast.py           → Non-intrusive floating desktop notification toast
+│   │   ├── tray.py            → System tray icon & single-instance lock guard
+│   │   └── utils.py           → Formatters, clock helpers, and text elision
+│   ├── tests/                 → Automated pytest suite
+│   ├── build_exe.bat          → 1-click standalone Windows .exe compiler
+│   ├── ember.ico              → Official multi-resolution Ember application icon
+│   ├── ember.spec             → PyInstaller standalone release specification
+│   ├── install.bat            → Automated Windows environment installer
+│   ├── launch.bat             → Clean silent application launcher
+│   ├── launch_debug.bat       → Diagnostic console launcher
+│   └── requirements.txt       → Python dependency ranges
 ├── CREDITS.md             → Full project attribution
 └── LICENSE                → MIT License
 ```
@@ -272,9 +278,10 @@ Ember/
 Ember features a comprehensive automated test suite covering models, themes, database integrity, playlists, and resilience:
 
 ```bat
-py -3 -m pytest tests/ -v
+cd pc
+.venv\Scripts\python.exe -m pytest tests/ -v
 ```
-*(All 89 tests passing across all subsystems.)*
+
 
 <br/>
 

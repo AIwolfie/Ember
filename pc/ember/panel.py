@@ -1595,7 +1595,7 @@ class FloatingPanel(QWidget):
             self.core.adopt(self._view_songs, index)
             self._set_status(f"playing {picked_song.title[:20]}")
         else:
-            self.core.play(picked_song, expand=True)
+            self.core.play(picked_song)
 
     # ------------------------------------------------------------- playlists management
     def _render_playlists_overview(self) -> None:
@@ -2459,6 +2459,8 @@ class FloatingPanel(QWidget):
     # ------------------------------------------------------------- debounced search
     def _on_field_changed(self, text: str) -> None:
         raw = text.strip()
+        if raw != getattr(self, "_active_search", None):
+            self._active_search = None
         if len(raw) >= 3 and not looks_like_link(raw):
             self._debounce_timer.start()
         else:
@@ -2486,7 +2488,7 @@ class FloatingPanel(QWidget):
 
     def _import_playlist(self, url: str) -> None:
         self._set_status("importing playlist...")
-        job = PlaylistImportJob(self.core.catalog, url)
+        job = PlaylistImportJob(url=url, catalog=self.core.catalog)
         job.signals.ready.connect(self._on_playlist_ready)
         job.signals.failed.connect(self._on_playlist_failed)
         self.core.pool.start(job)

@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import List
 
-from .config import APP_NAME, STREAM_CACHE_TTL_S, YTDLP_MAX_AGE_DAYS
+from .config import APP_NAME, ORG_NAME, STREAM_CACHE_TTL_S, YTDLP_MAX_AGE_DAYS
 from .stream import BASE_OPTIONS, ytdlp_age_days, ytdlp_version
 
 LOG_FILENAME = "ember.log"
@@ -23,7 +23,11 @@ LOG_FILENAME = "ember.log"
 def log_path() -> str:
     """Where the rotating log lives, matching what app.main() configures."""
     try:
-        from PyQt6.QtCore import QStandardPaths
+        from PyQt6.QtCore import QCoreApplication, QStandardPaths
+
+        if QCoreApplication.instance() is None:
+            QCoreApplication.setOrganizationName(ORG_NAME)
+            QCoreApplication.setApplicationName(APP_NAME)
 
         base = QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.AppDataLocation

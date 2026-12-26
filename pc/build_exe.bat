@@ -6,15 +6,11 @@ echo   Ember - Standalone Windows Release Builder
 echo ========================================================
 echo.
 
-where py >nul 2>nul
-if %errorlevel%==0 (
-    set "PY=py -3"
-) else (
-    set "PY=python"
-)
-
+call install.bat || exit /b 1
+set "PY=.venv\Scripts\python.exe"
+%PY% -m pip install "pyinstaller>=6,<7" || exit /b 1
 echo [1/3] Generating icon asset...
-%PY% -c "from PyQt6.QtWidgets import QApplication; import sys; app = QApplication(sys.argv); from ember.tray import write_icon; write_icon('ember.ico', 256)"
+%PY% -c "from PyQt6.QtWidgets import QApplication; import sys; app = QApplication(sys.argv); from ember.tray import write_icon; write_icon('ember.ico', 256)" || exit /b 1
 
 echo [2/3] Compiling standalone Ember.exe with PyInstaller...
 %PY% -m PyInstaller ember.spec --clean --noconfirm

@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime
 import html
 import logging
+from pathlib import Path
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,6 +38,7 @@ PERMANENT_FAILURE_MARKERS = (
     "sign in to confirm you’re not a bot",
     "this video is age-restricted",
     "video unavailable",
+    "this video is unavailable",
     "private video",
     "members-only",
 )
@@ -171,11 +173,8 @@ BASE_OPTIONS: Dict[str, Any] = {
     "retries": 0,
     "socket_timeout": 15,
     "extractor_retries": 0,
-    "extractor_args": {
-        "youtube": {
-            "player_client": ["android", "ios"],
-        }
-    },
+    # Use the extractor's maintained client selection and available JS runtimes.
+    "js_runtimes": {"deno": {}, "node": {}},
 }
 
 
@@ -247,6 +246,12 @@ class StreamResolver:
         """
         if not video_id:
             return None, "no track id", True
+
+        if video_id.startswith("local_"):
+            path = Path(video_id.removeprefix("local_"))
+            if path.is_absolute() and path.is_file():
+                return path.as_uri(), "", False
+            return None, "local file is missing", True
 
         # 1. Instant disk cache lookup (0ms load)
         if self.disk_cache and self.disk_cache.has(video_id):

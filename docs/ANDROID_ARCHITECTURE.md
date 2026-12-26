@@ -17,7 +17,7 @@ graph TD
 
 ## Layer Breakdown
 
-### 1. The Flutter UI Layer (`ember_flutter/lib/`)
+### 1. The Flutter UI Layer (`mobile/lib/`)
 The front-end user experience is built entirely in Flutter, providing a 120hz-capable, dynamically styled interface. We implemented a YouTube Music-inspired design system with:
 - **Dynamic Aesthetic**: Album art derived gradients and immersive Full Player layouts.
 - **Advanced Grids**: Algorithmic home screen with varying grid densities depending on category.
@@ -37,7 +37,7 @@ This is the boundary between the Android environment and the core Ember Python c
 - Manages exceptions gracefully, passing them back as structured errors rather than hard-crashing the VM.
 
 ### 4. Core Python Backend
-This is the same backend used by the desktop app, ensuring feature parity.
+The Android build loads shared Python modules from `pc/ember/` via the Chaquopy source set in `mobile/android/app/build.gradle.kts`. Keep both folders together when building Android.
 - **ytmusicapi**: Handles expansive catalog browsing, metadata fetching, and intelligent charting configurations.
 - **LRCLib REST Integration**: Actively bridges precise, timestamped `.lrc` lyric files through native REST parsing directly into the Flutter Player UI over the Bridge.
 - **Stream Resolver**: Evaluates and caches streaming endpoints.

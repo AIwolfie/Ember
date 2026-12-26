@@ -51,7 +51,7 @@ Ember Mobile is the companion Android music streaming client for Ember, built wi
 ### Development Run
 ```bash
 # 1. Clone & enter the folder
-cd ember_flutter
+cd mobile
 
 # 2. Get dependencies
 flutter pub get

@@ -51,7 +51,7 @@ Ember is built specifically for **Windows 10 & 11** with **Python 3.10 through 3
 ```bat
 # Clone your fork of Ember
 git clone https://github.com/<your-username>/Ember.git
-cd Ember
+cd Ember\pc
 
 # Create and populate isolated virtual environment
 python -m venv .venv
