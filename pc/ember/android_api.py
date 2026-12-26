@@ -45,10 +45,27 @@ def _get_catalog(*, interactive: bool = False) -> CatalogSource:
     return cat
 
 
+_MOBILE_STREAM_OPTIONS: Dict[str, Any] = {
+    "js_runtimes": {},
+    "youtube_include_dash_manifest": False,
+    "youtube_include_hls_manifest": False,
+    "extractor_args": {
+        "youtube": {
+            "player_client": ["android_sdkless"],
+            "player_skip": ["js"],
+        }
+    },
+}
+
+
 def _get_stream_resolver() -> StreamResolver:
     resolver = getattr(_thread_local, "stream_resolver", None)
     if resolver is None:
-        resolver = StreamResolver(cache=_shared_stream_cache)
+        # Chaquopy uses mobile clients without a desktop JavaScript runtime.
+        resolver = StreamResolver(
+            overrides=_MOBILE_STREAM_OPTIONS,
+            cache=_shared_stream_cache,
+        )
         _thread_local.stream_resolver = resolver
     return resolver
 

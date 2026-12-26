@@ -322,7 +322,7 @@ class PlaylistImportJob(CancellableJob):
                     if not query:
                         continue
                     try:
-                        matches = self.catalog.search(query, limit=1)
+                        matches = self.catalog.search(query, filter_type="songs", limit=1)
                         if matches:
                             songs.append(matches[0])
                     except Exception:

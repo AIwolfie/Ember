@@ -100,7 +100,7 @@ chaquopy {
     }
     sourceSets {
         getByName("main") {
-            srcDir("../../../ember")
+            srcDir("../../../pc/ember")
             // Exclude desktop-only PyQt6 GUI/tray modules from the Android APK.
             exclude(
                 "__main__.py",

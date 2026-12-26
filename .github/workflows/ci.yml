@@ -10,6 +10,9 @@ jobs:
   test:
     name: Test & Lint
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: pc
     strategy:
       fail-fast: false
       matrix:
@@ -24,6 +27,7 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
         cache: 'pip'
+        cache-dependency-path: pc/requirements.txt
 
     - name: Install Python dependencies
       run: |
@@ -40,14 +44,14 @@ jobs:
 
     - name: Run Pytest Suite
       run: |
-        pytest -v tests/
+        python -m pytest -v tests/
 
   flutter_ci:
     name: Flutter Mobile CI
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: ember_flutter
+        working-directory: mobile
 
     steps:
     - name: Checkout repository

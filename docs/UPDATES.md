@@ -39,7 +39,7 @@ Developer changes Ember Dart/Flutter code
 When fixing bugs, tweaking UI, updating themes, or adjusting playback/navigation logic in Dart:
 
 ```bash
-# 1. Make your changes in ember_flutter
+# 1. Make your changes in mobile
 git add .
 git commit -m "fix(player): improve mini player seek progression"
 
@@ -48,7 +48,7 @@ git push origin main
 ```
 
 **What happens next automatically:**
-1. GitHub Actions detects changes in `ember_flutter/`.
+1. GitHub Actions detects changes in `mobile/`.
 2. The workflow verifies code formatting, runs static analysis, and executes all unit tests.
 3. If all checks pass, it uses `shorebird patch android` to compile and distribute the patch to all existing users running that release.
 4. When users open Ember, the patch downloads silently in the background without interrupting music playback, and takes effect on the next launch.
@@ -70,7 +70,7 @@ This opens your browser to authenticate with your Google account on [console.sho
 Your Ember app is already initialized on Shorebird with:
 - **App Name**: `Ember`
 - **App ID**: `9120d38e-fba7-4b73-82a3-1775cf776425`
-- Config file: [`ember_flutter/shorebird.yaml`](file:///D:/project/Ember/Ember/ember_flutter/shorebird.yaml)
+- Config file: [`mobile/shorebird.yaml`](../mobile/shorebird.yaml)
 
 ### 3. Generate your CI Token
 Run in your terminal:
@@ -95,8 +95,8 @@ The initial production release has been compiled and registered on Shorebird Clo
 - **Release Version**: `1.0.0+1`
 - **Flutter Version**: `3.47.5`
 - **Engine Revision**: `ff900e7fba`
-- **Android App Bundle**: `ember_flutter/build/app/outputs/bundle/release/app-release.aab`
-- **Standalone Production APK**: `ember_flutter/build/app/outputs/flutter-apk/Ember.apk` (and `app-release.apk`)
+- **Android App Bundle**: `mobile/build/app/outputs/bundle/release/app-release.aab`
+- **Standalone Production APK**: `mobile/build/app/outputs/flutter-apk/Ember.apk` (and `app-release.apk`)
 
 Distribute this APK to your users or attach it to your GitHub Releases. Every future OTA patch created by GitHub Actions or local CLI will patch this baseline seamlessly.
 
@@ -107,7 +107,7 @@ Distribute this APK to your users or attach it to your GitHub Releases. Every fu
 If you wish to deploy an OTA patch manually from your developer machine instead of GitHub Actions:
 
 ```bash
-cd ember_flutter
+cd mobile
 
 # Dry-run validation (checks for native or asset differences without deploying)
 shorebird patch android --dry-run

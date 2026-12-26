@@ -390,3 +390,52 @@ def test_every_lifecycle_line_carries_the_generation(caplog: pytest.LogCaptureFi
     assert lines, "the lifecycle logger produced nothing"
     assert all("gen=" in line for line in lines)
     assert "gen=2" in lines[-1]
+
+def test_no_radio_when_endless_is_disabled():
+    core = _core()
+    core.set_auto_queue(False)
+    core.adopt([_song("only")])
+    core.forward(force=True)
+    core.pool.start.assert_not_called()
+    assert not core._extending
+
+
+def test_duplicate_track_keeps_selected_position():
+    core = _core([_song("a"), _song("b"), _song("a")])
+    core.play_at(2)
+    assert core.cursor == 2
+
+
+def test_timeout_rejects_late_load():
+    core = _core()
+    song = _song("slow")
+    core.play(song)
+    core._on_switch_timeout()
+    core._on_stream_ready(song, SIGNED_URL)
+    core.player.setSource.assert_not_called()
+
+
+def test_new_selection_cancels_pending_tail_advance():
+    core = _core([_song("a")])
+    core.forward(force=True)
+    core.adopt([_song("new")])
+    core._on_radio_failed("a", "stale")
+    core._on_radio_ready("new", [_song("next")])
+    assert core.current.video_id == "new"
+    assert not core._extending
+
+
+def test_local_file_is_replayable_without_network(tmp_path):
+    from ember.stream import StreamResolver
+
+    path = tmp_path / "a track.wav"
+    path.write_bytes(b"test")
+    core = _core()
+    core.play_local_file(str(path))
+    core.pool.start.assert_not_called()
+    resolver = StreamResolver()
+    resolver._probe = MagicMock()
+    assert resolver.stream_url(core.current.video_id) == path.as_uri()
+    path.unlink()
+    assert resolver.resolve(core.current.video_id)[2] is True
+    resolver._probe.assert_not_called()

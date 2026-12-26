@@ -180,6 +180,11 @@ class CatalogSource:
         found: List[Song] = []
         seen = set()
         for item in raw_results:
+            # Browse IDs open catalog pages and cannot be played as video IDs.
+            if filter_type in ("songs", "videos") and (
+                not isinstance(item, dict) or not str(item.get("videoId") or "").strip()
+            ):
+                continue
             song = self._build(item, duration_key="duration")
             if song and song.video_id and song.video_id not in seen:
                 seen.add(song.video_id)
@@ -210,6 +215,8 @@ class CatalogSource:
             return related
 
         for item in watch.get("tracks") or []:
+            if not isinstance(item, dict) or not item.get("videoId"):
+                continue
             song = self._build(item, duration_key="length")
             if song is None or song.video_id in seen:
                 continue

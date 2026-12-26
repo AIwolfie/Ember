@@ -5,11 +5,12 @@ on:
     branches:
       - main
     paths:
-      - 'ember_flutter/**'
+      - 'mobile/**'
       - '.github/workflows/pipeline.yml'
 
 jobs:
   build_and_deploy:
+    if: ${{ !contains(github.event.head_commit.message, '[skip android release]') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -37,7 +38,7 @@ jobs:
       - name: Extract version from pubspec
         id: extract_version
         run: |
-          VERSION=$(grep '^version: ' ember_flutter/pubspec.yaml | awk '{print $2}' | tr -d '\r')
+          VERSION=$(grep '^version: ' mobile/pubspec.yaml | awk '{print $2}' | tr -d '\r')
           echo "APP_VERSION=$VERSION" >> $GITHUB_ENV
           VERSION_NAME=$(echo $VERSION | cut -d '+' -f 1)
           echo "APP_VERSION_NAME=$VERSION_NAME" >> $GITHUB_ENV
@@ -49,11 +50,11 @@ jobs:
 
       - name: Inject .env config
         run: |
-          echo "GROQ_KEY=${{ secrets.GROQ_KEY }}" > ember_flutter/.env
+          echo "GROQ_KEY=${{ secrets.GROQ_KEY }}" > mobile/.env
 
       - name: Get Dependencies
         run: flutter pub get
-        working-directory: ember_flutter
+        working-directory: mobile
 
       - name: Check Shorebird Token
         id: check_token
@@ -74,7 +75,7 @@ jobs:
         env:
           SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
         run: |
-          cd ember_flutter
+          cd mobile
           if shorebird releases list | grep -q "${{ env.APP_VERSION }}"; then
             echo "IS_PATCH=true" >> $GITHUB_ENV
             echo "Branch version exists. We will push an OTA PATCH."
@@ -88,25 +89,25 @@ jobs:
         env:
           SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
         run: |
-          cd ember_flutter
+          cd mobile
           shorebird release android --artifact apk --no-confirm
 
       - name: Build Standard APK Fallback
         if: env.HAS_TOKEN == 'false'
         run: |
-          cd ember_flutter
+          cd mobile
           flutter build apk --release --split-debug-info=build/app/outputs/symbols
 
       - name: Commit APK to repository
         if: env.IS_PATCH == 'false'
         run: |
           mkdir -p Android_APK
-          if [ -f "ember_flutter/build/app/outputs/apk/release/app-release.apk" ]; then
-            cp ember_flutter/build/app/outputs/apk/release/app-release.apk Android_APK/Ember_Latest.apk
-            cp ember_flutter/build/app/outputs/apk/release/app-release.apk Android_APK/Ember_v${{ env.APP_VERSION_NAME }}.apk
+          if [ -f "mobile/build/app/outputs/apk/release/app-release.apk" ]; then
+            cp mobile/build/app/outputs/apk/release/app-release.apk Android_APK/Ember_Latest.apk
+            cp mobile/build/app/outputs/apk/release/app-release.apk Android_APK/Ember_v${{ env.APP_VERSION_NAME }}.apk
           else
-            cp ember_flutter/build/app/outputs/flutter-apk/app-release.apk Android_APK/Ember_Latest.apk
-            cp ember_flutter/build/app/outputs/flutter-apk/app-release.apk Android_APK/Ember_v${{ env.APP_VERSION_NAME }}.apk
+            cp mobile/build/app/outputs/flutter-apk/app-release.apk Android_APK/Ember_Latest.apk
+            cp mobile/build/app/outputs/flutter-apk/app-release.apk Android_APK/Ember_v${{ env.APP_VERSION_NAME }}.apk
           fi
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
@@ -132,5 +133,5 @@ jobs:
         env:
           SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
         run: |
-          cd ember_flutter
+          cd mobile
           shorebird patch android --allow-native-diffs --allow-asset-diffs --no-confirm

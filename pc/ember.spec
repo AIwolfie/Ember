@@ -5,11 +5,13 @@ datas = []
 datas += collect_data_files('qtawesome')
 datas += collect_data_files('ytmusicapi')
 datas += collect_data_files('yt_dlp')
+datas += collect_data_files('yt_dlp_ejs')
 
 hiddenimports = []
 hiddenimports += collect_submodules('ember')
 hiddenimports += collect_submodules('ytmusicapi')
 hiddenimports += collect_submodules('yt_dlp')
+hiddenimports += collect_submodules('yt_dlp_ejs')
 hiddenimports += collect_submodules('qtawesome')
 hiddenimports += [
     'PyQt6.QtMultimedia',

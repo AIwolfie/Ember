@@ -9,13 +9,13 @@ minutes instead of an hour.
 user action (panel.py)
         |
         v
-PlaybackCore.play(song)                      ember/player.py
+PlaybackCore.play(song)                      pc/ember/player.py
         |  bumps _generation, sets _wanted, arms the switch watchdog
         |
-        +--> LoadJob  (playback_pool, 2 threads)   ember/jobs.py
+        +--> LoadJob  (playback_pool, 2 threads)   pc/ember/jobs.py
         |         |
         |         v
-        |    StreamResolver.resolve(video_id)      ember/stream.py
+        |    StreamResolver.resolve(video_id)      pc/ember/stream.py
         |         |  cache hit -> url
         |         |  miss -> yt-dlp extract -> cache.put
         |         v
@@ -39,7 +39,7 @@ pyqtSignals: song_changed, cursor_changed, queue_changed, playing_changed,
              progress_changed, length_changed, loading_changed, notice
         |
         v
-FloatingPanel (ember/panel.py) repaints
+FloatingPanel (pc/ember/panel.py) repaints
 ```
 
 ## The playback state machine
