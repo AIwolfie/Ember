@@ -34,10 +34,12 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     StorageLoadAll event,
     Emitter<StorageState> emit,
   ) async {
-    final sh = await _db.getSearchHistory();
-    final ph = await _db.getPlayHistory();
-    final fav = await _db.getFavorites();
-    final pl = await _db.getAllPlaylists();
+    final (sh, ph, fav, pl) = await (
+      _db.getSearchHistory(),
+      _db.getPlayHistory(),
+      _db.getFavorites(),
+      _db.getAllPlaylists(),
+    ).wait;
 
     emit(
       state.copyWith(
@@ -92,6 +94,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     Emitter<StorageState> emit,
   ) async {
     await _db.clearPlayHistory();
+    RecommenderService.instance.bumpTasteVersion();
     emit(state.copyWith(playHistory: []));
   }
 
@@ -125,6 +128,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     for (final track in event.tracks) {
       await _db.addToPlaylist(event.name, track);
     }
+    RecommenderService.instance.bumpTasteVersion();
     final pl = await _db.getAllPlaylists();
     emit(state.copyWith(playlists: pl));
   }
@@ -144,6 +148,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     Emitter<StorageState> emit,
   ) async {
     await _db.removeFromPlaylist(event.name, event.videoId);
+    RecommenderService.instance.bumpTasteVersion();
     final pl = await _db.getAllPlaylists();
     emit(state.copyWith(playlists: pl));
   }
@@ -153,6 +158,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     Emitter<StorageState> emit,
   ) async {
     await _db.deletePlaylist(event.name);
+    RecommenderService.instance.bumpTasteVersion();
     final pl = await _db.getAllPlaylists();
     emit(state.copyWith(playlists: pl));
   }

@@ -10,29 +10,35 @@ class AiRecommendationResponse {
   final List<Map<String, String>> songs;
   final List<Map<String, String>> discoverySongs;
   final String reason;
+  final bool isFallback;
 
   AiRecommendationResponse({
     required this.songs,
     this.discoverySongs = const [],
     required this.reason,
+    this.isFallback = false,
   });
 }
 
 class AiRecommendationService {
-  static final Map<String, Future<AiRecommendationResponse>> _activeRequests = {};
+  static final Map<String, Future<AiRecommendationResponse>> _activeRequests =
+      {};
   static const int _moodCacheTtlMs = 4 * 60 * 60 * 1000; // 4 hours
 
   /// Gets a personalized Mood Mix, falling back to local taste if offline.
   static Future<AiRecommendationResponse> getAiMix(
     String mood, {
     bool forceRefresh = false,
+    Set<String> previousPicks = const {},
   }) async {
-    final requestKey = '${mood}_$forceRefresh';
+    final requestKey =
+        '${mood}_${forceRefresh}_${RecommenderService.instance.feedbackChanges.value}';
     if (_activeRequests.containsKey(requestKey)) {
       return _activeRequests[requestKey]!;
     }
 
-    final future = _getAiMixInternal(mood, forceRefresh: forceRefresh);
+    final future = _getAiMixInternal(mood,
+        forceRefresh: forceRefresh, previousPicks: previousPicks);
     _activeRequests[requestKey] = future;
 
     try {
@@ -64,6 +70,7 @@ class AiRecommendationService {
   static Future<AiRecommendationResponse> _getAiMixInternal(
     String mood, {
     bool forceRefresh = false,
+    Set<String> previousPicks = const {},
   }) async {
     try {
       final db = DatabaseService.instance;
@@ -85,6 +92,7 @@ class AiRecommendationService {
               final cachedDiscovery = (decoded['discovery'] as List? ?? [])
                   .map((e) => Map<String, String>.from(e as Map))
                   .toList();
+              await recommender.loadFeedback();
               return AiRecommendationResponse(
                 songs: cachedSongs,
                 discoverySongs: cachedDiscovery,
@@ -99,9 +107,9 @@ class AiRecommendationService {
       await recommender.initializeAffinities();
       final topArtists = recommender.getTopArtistNames(limit: 3);
       final hint = _moodSearchHint(mood);
-      final smartSeeds = await recommender.selectSmartSeeds(maxSeeds: 2);
 
-      // 2. Parallel Candidate Generation: curated YTMusic mood playlists + taste queries + seed radio
+      // Keep every source tied to the requested mood. Affinities still
+      // personalize ranking without mixing unrelated seed radio into it.
       final candidateFutures = <Future<Result<List<Map<String, String>>>>>[
         PythonService.moodMix(mood, limit: 24, forceRefresh: forceRefresh),
         PythonService.search('$mood $hint', filterType: 'songs'),
@@ -111,42 +119,20 @@ class AiRecommendationService {
             ),
       ];
 
-      final tasteFuture = smartSeeds.isNotEmpty
-          ? recommender.getRecommendations(
-              smartSeeds,
-              limit: 12,
-              includeRelatedGraph: false,
-              forHome: true,
-            )
-          : Future.value(const <Map<String, String>>[]);
-
-      final sourceLists = await RecommenderService.collectSources([
-        ...candidateFutures,
-        tasteFuture.then<Result<List<Map<String, String>>>>((tracks) => Success(tracks)),
-      ]);
-
+      final sourceLists =
+          await RecommenderService.collectSources(candidateFutures);
       final rankedMain = recommender.rankAndFilterCandidates(
         sourceLists: sourceLists,
-        limit: 20,
+        previousPicks: previousPicks,
+        limit: 26,
         forHome: true,
       );
 
       if (rankedMain.isNotEmpty) {
         final primarySongs = rankedMain.take(12).toList();
-        final primaryIds =
-            primarySongs.map((e) => e['videoId'] ?? '').toSet();
-
-        // Separate discovery pool from curated mood playlists
-        final curatedDiscovery = recommender.rankAndFilterCandidates(
-          sourceLists: sourceLists.take(2).toList(),
-          excludeIds: primaryIds,
-          limit: 14,
-          forHome: true,
-        );
-
-        final artistHighlight = topArtists.isNotEmpty
-            ? 'Featuring ${topArtists.take(2).join(' & ')} vibes for $mood'
-            : 'Curated $mood tracks picked for you';
+        final curatedDiscovery = rankedMain.skip(12).toList();
+        final artistHighlight =
+            RecommenderService.featuredArtists(primarySongs);
 
         final responseObj = AiRecommendationResponse(
           songs: primarySongs,
@@ -155,15 +141,18 @@ class AiRecommendationService {
         );
 
         unawaited(
-          db.setCache(
-            cacheKey,
-            jsonEncode({
-              'timestamp': DateTime.now().millisecondsSinceEpoch,
-              'songs': responseObj.songs,
-              'discovery': responseObj.discoverySongs,
-              'reason': responseObj.reason,
-            }),
-          ),
+          db
+              .setCache(
+                cacheKey,
+                jsonEncode({
+                  'timestamp': DateTime.now().millisecondsSinceEpoch,
+                  'songs': responseObj.songs,
+                  'discovery': responseObj.discoverySongs,
+                  'reason': responseObj.reason,
+                }),
+              )
+              .catchError(
+                  (Object e) => debugPrint('Mood cache write failed: $e')),
         );
         return responseObj;
       }
@@ -175,14 +164,12 @@ class AiRecommendationService {
   }
 
   static Future<AiRecommendationResponse> _getLocalFallback(String mood) async {
-    final seeds = await RecommenderService.instance.selectSmartSeeds(maxSeeds: 3);
-    final localRecs = await RecommenderService.instance.getRecommendations(
-      seeds.isNotEmpty ? seeds : ['default'],
-      forHome: true,
-    );
+    final local =
+        await RecommenderService.instance.getListenAgainTracks(limit: 12);
     return AiRecommendationResponse(
-      songs: localRecs.take(12).toList(),
-      reason: "Offline $mood picks from your library",
+      songs: local,
+      isFallback: true,
+      reason: 'Showing your recent music while the $mood mix is unavailable.',
     );
   }
 }

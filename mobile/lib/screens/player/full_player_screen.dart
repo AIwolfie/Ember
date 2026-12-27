@@ -22,6 +22,21 @@ import '../../widgets/playback_speed_sheet.dart';
 import '../../widgets/playlist_sheet.dart';
 import '../download/bloc/download_bloc.dart';
 
+// The last line at or before the current position, including after a seek.
+int activeLyricIndex(List<Duration> times, Duration position) {
+  var low = 0;
+  var high = times.length;
+  while (low < high) {
+    final mid = (low + high) ~/ 2;
+    if (times[mid] <= position) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low - 1;
+}
+
 class FullPlayerScreen extends StatefulWidget {
   const FullPlayerScreen({super.key});
 
@@ -35,6 +50,7 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
   String? _cachedLyricsRaw;
   List<Map<String, dynamic>> _cachedParsedLines = const [];
   bool _cachedHasTimestamps = false;
+  Stream<({int index, bool follow})>? _lyricChanges;
   final DraggableScrollableController _sheetController = DraggableScrollableController();
   final Map<int, GlobalKey> _lyricKeys = {};
   int _lastActiveIndex = -1;
@@ -50,7 +66,7 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
     super.dispose();
   }
 
-  void _ensureLyricsParsed(String raw) {
+  void _ensureLyricsParsed(String raw, AudioPlayer player) {
     if (_cachedLyricsRaw == raw) return;
     _cachedLyricsRaw = raw;
     final rawLines = raw.split(RegExp(r'\r?\n'));
@@ -104,6 +120,15 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
       );
     }
     _cachedParsedLines = _cachedHasTimestamps ? timedLines : plainLines;
+    // No position subscription for plain text. For synced lyrics rebuild
+    // only at line boundaries or when the sheet opens for auto-scrolling.
+    final times = timedLines.map((line) => line['time'] as Duration).toList();
+    _lyricChanges = times.isEmpty
+        ? null
+        : player.positionStream.map((position) => (
+              index: activeLyricIndex(times, position),
+              follow: _sheetController.isAttached && _sheetController.size > 0.25,
+            )).distinct();
   }
 
   Widget _buildAlbumArtSlide(Map<String, String> track, double artSize) {
@@ -572,6 +597,7 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
               _cachedLyricsRaw = null;
               _cachedParsedLines = const [];
               _cachedHasTimestamps = false;
+              _lyricChanges = null;
               _lyricKeys.clear();
               _lyricsFuture = PythonService.lyrics(
                 videoId ?? '',
@@ -895,29 +921,17 @@ class _FullPlayerScreenState extends State<FullPlayerScreen> {
 
               final result = snapshot.data;
               if (result is Success<String>) {
-                _ensureLyricsParsed(result.data);
+                _ensureLyricsParsed(result.data, audioBloc.player);
                 final bool hasTimestamps = _cachedHasTimestamps;
                 final parsedLines = _cachedParsedLines;
 
-                return StreamBuilder<Duration>(
-                  stream: audioBloc.player.positionStream,
-                  builder: (context, posSnap) {
-                    final pos = posSnap.data ?? Duration.zero;
-
-                    int activeIndex = -1;
-                    if (hasTimestamps) {
-                      for (int i = 0; i < parsedLines.length; i++) {
-                        final lineTime = parsedLines[i]['time'] as Duration?;
-                        if (lineTime != null && pos >= lineTime) {
-                          activeIndex = i;
-                        }
-                      }
-                    }
-
+                return StreamBuilder<({int index, bool follow})>(
+                  stream: _lyricChanges,
+                  builder: (context, snapshot) {
+                    final activeIndex = snapshot.data?.index ?? -1;
                     if (activeIndex != -1 &&
                         activeIndex != _lastActiveIndex &&
-                        _sheetController.isAttached &&
-                        _sheetController.size > 0.25) {
+                        snapshot.data?.follow == true) {
                       _lastActiveIndex = activeIndex;
                       WidgetsBinding.instance.addPostFrameCallback((_) {
                         if (!mounted) return;

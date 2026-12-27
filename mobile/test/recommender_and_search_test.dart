@@ -67,6 +67,21 @@ void main() {
   });
 
   group('SearchAlgorithm.optimizeResults', () {
+    test('typing, backspacing and changing filters preserve hidden matches', () {
+      final index = SearchIndex([
+        for (var i = 0; i < 40; i++)
+          {'videoId': 'item$i', 'title': 'Sky $i', 'artist': 'Group'},
+        {'videoId': 'last', 'title': 'Sky light', 'artist': 'Sun'},
+        {'videoId': 'artist', 'title': 'Sky light', 'type': 'artist'},
+      ]);
+      expect(index.matches('sky', filterType: 'songs'), hasLength(12));
+      expect(index.matches('sky light', filterType: 'songs').single['videoId'], 'last');
+      expect(index.matches('sky light sun', filterType: 'songs').single['videoId'], 'last');
+      expect(index.matches('sky', filterType: 'songs'), hasLength(12));
+      expect(index.matches('sky light', filterType: 'artists').single['videoId'], 'artist');
+      expect(index.matches('group sky 39').single['videoId'], 'item39');
+    });
+
     test('preserves multiple artists when searching under Artists filter', () {
       final raw = <Map<String, String>>[
         {'videoId': 'a1', 'title': 'Arijit Singh', 'artist': 'Arijit Singh', 'type': 'artist'},

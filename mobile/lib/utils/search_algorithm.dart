@@ -132,10 +132,19 @@ class SearchAlgorithm {
   }
 }
 
+typedef _SearchRow = ({
+  Map<String, String> track,
+  String title,
+  String text,
+  String filter,
+});
+
 /// Normalize once per library snapshot rather than once per keystroke.
 class SearchIndex {
-  final _rows =
-      <({Map<String, String> track, String title, String text, String type})>[];
+  final _rows = <_SearchRow>[];
+  List<_SearchRow>? _candidates;
+  String _lastQuery = '';
+  String? _lastFilter;
 
   SearchIndex(Iterable<Map<String, String>> tracks) {
     final seen = <String>{};
@@ -146,7 +155,7 @@ class SearchIndex {
       final artist = SearchAlgorithm._normalize(track['artist']);
       _rows.add((
         track: track,
-        type: track['type'] ?? 'song',
+        filter: "${track['type'] ?? 'song'}s",
         title: title,
         text: '$title $artist',
       ));
@@ -156,21 +165,33 @@ class SearchIndex {
   List<Map<String, String>> matches(String query, {String? filterType}) {
     final q = SearchAlgorithm._normalize(query);
     if (q.isEmpty) return [];
-    final words = q.split(' ');
+    final words = q.contains(' ') ? q.split(' ') : null;
     final exact = <Map<String, String>>[];
     final prefix = <Map<String, String>>[];
     final other = <Map<String, String>>[];
-    for (final row in _rows) {
-      if (filterType != null && '${row.type}s' != filterType) continue;
+    // Extending a query can only narrow the candidates. Retain all matches
+    // (even beyond the 12 displayed), so a later exact match isn't lost.
+    final rows = _lastFilter == filterType && q.startsWith(_lastQuery)
+        ? _candidates ?? _rows
+        : _rows;
+    final candidates = <_SearchRow>[];
+    for (final row in rows) {
+      if (filterType != null && row.filter != filterType) continue;
+      if (words == null ? !row.text.contains(q) : !words.every(row.text.contains)) {
+        continue;
+      }
+      candidates.add(row);
       if (row.title == q) {
-        exact.add(row.track);
-        if (exact.length == 12) break;
+        if (exact.length < 12) exact.add(row.track);
       } else if (prefix.length < 12 && row.title.startsWith(q)) {
         prefix.add(row.track);
-      } else if (other.length < 12 && words.every(row.text.contains)) {
+      } else if (other.length < 12) {
         other.add(row.track);
       }
     }
+    _lastQuery = q;
+    _lastFilter = filterType;
+    _candidates = candidates;
     return [...exact, ...prefix, ...other].take(12).toList();
   }
 }

@@ -37,9 +37,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
       final id = track['videoId'];
       if (id != null && id.isNotEmpty && seen.add(id)) {
         uniqueHistory.add(track);
+        if (uniqueHistory.length == 20) break;
       }
     }
-    return uniqueHistory.take(20).toList();
+    return uniqueHistory;
   }
 
   void _showImportPlaylistDialog(BuildContext context) {
@@ -164,6 +165,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
     return BlocBuilder<ThemeCubit, EmberThemeOption>(
       builder: (context, themeOption) {
         return BlocBuilder<StorageBloc, StorageState>(
+          buildWhen: (previous, current) =>
+              !identical(previous.playHistory, current.playHistory) ||
+              !identical(previous.playlists, current.playlists) ||
+              !identical(previous.favorites, current.favorites),
           builder: (context, storage) {
             final recentTracks = _buildRecentList(storage.playHistory);
             return Scaffold(
@@ -388,12 +393,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
     int index,
   ) {
     final videoId = track['videoId'] ?? '';
-    return BlocBuilder<AudioBloc, AudioState>(
-      builder: (context, audioState) {
-        final isCurrent = videoId.isNotEmpty &&
-            audioState.currentTrack?['videoId'] == videoId;
-        final isPlaying = audioState.playerState?.playing ?? false;
-        final isBusy = audioState.isFetchingStream;
+    return BlocSelector<AudioBloc, AudioState, ({bool playing, bool busy})?>(
+      selector: (state) => videoId.isNotEmpty && state.currentTrack?['videoId'] == videoId
+          ? (playing: state.playerState?.playing == true, busy: state.isFetchingStream)
+          : null,
+      builder: (context, status) {
+        final isCurrent = status != null;
+        final isPlaying = status?.playing ?? false;
+        final isBusy = status?.busy ?? false;
 
         return Container(
           width: 110,

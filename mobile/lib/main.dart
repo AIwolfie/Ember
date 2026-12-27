@@ -28,9 +28,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 
-void main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-
+Future<void> _initAudio() async {
   await JustAudioBackground.init(
     androidNotificationChannelId: 'com.example.ember.channel.audio',
     androidNotificationChannelName: 'Ember Music',
@@ -45,9 +43,21 @@ void main() async {
   // immediately for Bluetooth and wired earbuds routing.
   final audioSession = await AudioSession.instance;
   await audioSession.configure(const AudioSessionConfiguration.music());
+}
 
+Future<bool> _initStorage(StorageBloc storage) async {
+  await storage.init();
+  final db = DatabaseService.instance;
+  final needsOnboarding = await db.getCache('onboarding_done') == null;
+  if (needsOnboarding) await db.setCache('onboarding_done', 'true');
+  return needsOnboarding;
+}
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
   final storageBloc = StorageBloc();
-  await storageBloc.init();
+  final (needsOnboarding, _) =
+      await (_initStorage(storageBloc), _initAudio()).wait;
   unawaited(DatabaseService.instance.pruneExpiredCache());
 
   // Non-blocking silent background OTA check via Shorebird
@@ -68,37 +78,14 @@ void main() async {
           create: (_) => HomeBloc()..add(const HomeLoadRequested()),
         ),
       ],
-      child: const EmberApp(),
+      child: EmberApp(needsOnboarding: needsOnboarding),
     ),
   );
 }
 
-class EmberApp extends StatefulWidget {
-  const EmberApp({super.key});
-
-  @override
-  State<EmberApp> createState() => _EmberAppState();
-}
-
-class _EmberAppState extends State<EmberApp> {
-  bool _isLoading = true;
-  bool _needsOnboarding = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _checkOnboarding();
-  }
-
-  Future<void> _checkOnboarding() async {
-    final db = DatabaseService.instance;
-    final onboardingDone = await db.getCache('onboarding_done');
-    if (onboardingDone == null) {
-      _needsOnboarding = true;
-      await db.setCache('onboarding_done', 'true');
-    }
-    setState(() => _isLoading = false);
-  }
+class EmberApp extends StatelessWidget {
+  final bool needsOnboarding;
+  const EmberApp({super.key, this.needsOnboarding = false});
 
   @override
   Widget build(BuildContext context) {
@@ -108,11 +95,7 @@ class _EmberAppState extends State<EmberApp> {
           title: 'Ember',
           debugShowCheckedModeBanner: false,
           theme: YTTheme.getTheme(currentTheme),
-          home: _isLoading
-              ? const Scaffold(body: Center(child: CircularProgressIndicator()))
-              : (_needsOnboarding
-                  ? const OnboardingScreen()
-                  : const MainLayout()),
+          home: needsOnboarding ? const OnboardingScreen() : const MainLayout(),
         );
       },
     );
@@ -129,12 +112,24 @@ class MainLayout extends StatefulWidget {
 class _MainLayoutState extends State<MainLayout> {
   int _currentIndex = 0;
   final _searchFocus = FocusNode();
+  final _visited = {0};
+  late final _tabs = <Widget>[
+    const HomeScreen(),
+    SearchScreen(focusNode: _searchFocus),
+    const LibraryScreen(),
+    const AboutScreen(),
+  ];
 
   void _selectTab(int index) {
     if (index == 0 && _currentIndex != 0) {
       context.read<HomeBloc>().add(const HomeSoftRefreshRequested());
     }
-    setState(() => _currentIndex = index);
+    if (index != _currentIndex) {
+      setState(() {
+        _visited.add(index);
+        _currentIndex = index;
+      });
+    }
     if (index == 1) {
       _searchFocus.requestFocus();
     } else {
@@ -381,15 +376,19 @@ class _MainLayoutState extends State<MainLayout> {
                             size: 32,
                           ),
                           const SizedBox(width: 8),
-                          Text(
-                            'Ember',
-                            style: Theme.of(context)
-                                .textTheme
-                                .displayMedium
-                                ?.copyWith(
-                                  fontWeight: FontWeight.bold,
-                                  letterSpacing: 1.2,
-                                ),
+                          Flexible(
+                            child: Text(
+                              'Ember',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .displayMedium
+                                  ?.copyWith(
+                                    fontWeight: FontWeight.bold,
+                                    letterSpacing: 1.2,
+                                  ),
+                            ),
                           ),
                         ],
                       ),
@@ -418,9 +417,12 @@ class _MainLayoutState extends State<MainLayout> {
                                       HapticFeedback.lightImpact();
                                       final homeState =
                                           context.read<HomeBloc>().state;
-                                      final activeMood = homeState is HomeLoaded
-                                          ? homeState.activeMood
-                                          : null;
+                                      final activeMood = switch (homeState) {
+                                        HomeLoaded() => homeState.activeMood,
+                                        HomeAILoading() => homeState.targetMood,
+                                        HomeError() => homeState.mood,
+                                        _ => null,
+                                      };
                                       context.read<HomeBloc>().add(
                                             HomeLoadRequested(
                                               forceRefresh: true,
@@ -455,10 +457,11 @@ class _MainLayoutState extends State<MainLayout> {
               body: IndexedStack(
                 index: _currentIndex,
                 children: [
-                  const HomeScreen(),
-                  SearchScreen(focusNode: _searchFocus),
-                  const LibraryScreen(),
-                  const AboutScreen(),
+                  for (var i = 0; i < _tabs.length; i++)
+                    TickerMode(
+                      enabled: i == _currentIndex,
+                      child: _visited.contains(i) ? _tabs[i] : const SizedBox.shrink(),
+                    ),
                 ],
               ),
             ),

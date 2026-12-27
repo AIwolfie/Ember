@@ -23,6 +23,8 @@ class DownloadsScreen extends StatelessWidget {
         body: Stack(
           children: [
             BlocBuilder<DownloadBloc, DownloadState>(
+              buildWhen: (before, after) =>
+                  !identical(before.downloadedTracks, after.downloadedTracks),
               builder: (context, downloadState) {
                 final downloads = downloadState.downloadedTracks
                     .map((e) => e['trackData'] as Map<String, String>)

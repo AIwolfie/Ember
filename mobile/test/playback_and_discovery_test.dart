@@ -6,6 +6,7 @@ import 'package:ember_flutter/blocs/audio/audio_event.dart';
 import 'package:ember_flutter/screens/home/bloc/home_bloc.dart';
 import 'package:ember_flutter/screens/home/bloc/home_event.dart';
 import 'package:ember_flutter/screens/home/bloc/home_state.dart';
+import 'package:ember_flutter/screens/player/full_player_screen.dart';
 import 'package:ember_flutter/services/database_service.dart';
 import 'package:ember_flutter/services/python_service.dart';
 import 'package:ember_flutter/services/recommender_service.dart';
@@ -106,6 +107,7 @@ void main() {
   const db = MethodChannel('com.tekartik.sqflite');
   final resolutions = <String, Completer<void>>{};
   final calls = <String>[];
+  final queries = <String>[];
   late _Player player;
   late AudioBloc audio;
   late List<String> started;
@@ -113,6 +115,7 @@ void main() {
   setUp(() {
     resolutions.clear();
     calls.clear();
+    queries.clear();
     started = [];
     player = _Player();
     messenger.setMockMethodCallHandler(db, (call) async {
@@ -122,6 +125,7 @@ void main() {
         case 'openDatabase':
           return {'id': 1};
         case 'query':
+          queries.add(call.arguments['sql'] as String);
           if (call.arguments['sql'].toString().contains('user_version')) {
             return [
               {'user_version': 2}
@@ -221,6 +225,229 @@ void main() {
     }
   });
 
+  test('overlapping refreshes share one request and keep the visible feed',
+      () async {
+    final refresh = Completer<String>();
+    var requests = 0;
+    var radioRequests = 0;
+    String feed(String name) => jsonEncode([
+          {
+            'title': name,
+            'tracks': [song(name)]
+          }
+        ]);
+    messenger.setMockMethodCallHandler(python, (call) async {
+      if (call.method == 'get_home') {
+        if (++requests == 1) return feed('First');
+        return refresh.future;
+      }
+      if (call.method == 'similar') {
+        radioRequests++;
+        return jsonEncode([song('radio')]);
+      }
+      if (call.method == 'set_playback_wakelock') return true;
+      return '[]';
+    });
+    final home = HomeBloc();
+    try {
+      final first = Completer<void>();
+      home.add(HomeLoadRequested(forceRefresh: true, completer: first));
+      await first.future.timeout(const Duration(seconds: 2));
+      final visible = (home.state as HomeLoaded).sections;
+      await PythonService.similar('keep-radio');
+      queries.clear();
+      final pulls = [Completer<void>(), Completer<void>()];
+      for (final pull in pulls) {
+        home.add(HomeLoadRequested(forceRefresh: true, completer: pull));
+      }
+      await flush();
+      expect(requests, 2);
+      expect(queries.where((q) => q.contains('play_events')), isEmpty);
+      expect((home.state as HomeLoaded).sections, same(visible));
+      expect((home.state as HomeLoaded).isRefreshing, isTrue);
+      expect(pulls.every((pull) => !pull.isCompleted), isTrue);
+      refresh.complete(feed('Updated'));
+      await Future.wait(pulls.map((pull) => pull.future))
+          .timeout(const Duration(seconds: 2));
+      expect((home.state as HomeLoaded).isRefreshing, isFalse);
+      expect((home.state as HomeLoaded).sections.single['title'], 'Updated');
+      await PythonService.similar('keep-radio');
+      expect(radioRequests, 1);
+    } finally {
+      if (!refresh.isCompleted) refresh.complete('[]');
+      await home.close();
+    }
+  });
+
+  test(
+      'feedback prunes visible Home immediately and late catalog data stays filtered',
+      () async {
+    final refresh = Completer<String>();
+    final hidden = song('hidden-track');
+    final feed = jsonEncode([
+      {
+        'title': 'A shelf',
+        'tracks': [
+          hidden,
+          song('collab', 'Together', 'River feat. Meadow'),
+          song('keep'),
+          {'type': 'artist', 'title': 'Meadow', 'videoId': 'artist-meadow'}
+        ],
+      }
+    ]);
+    var requests = 0;
+    messenger.setMockMethodCallHandler(python, (call) async {
+      if (call.method == 'get_home') {
+        return ++requests == 1 ? feed : refresh.future;
+      }
+      if (call.method == 'set_playback_wakelock') return true;
+      return '[]';
+    });
+    final home = HomeBloc();
+    final rec = RecommenderService.instance;
+    List<String> ids() => [
+          for (final section in (home.state as HomeLoaded).sections)
+            for (final track in (section['tracks'] as List))
+              track['videoId'] as String,
+        ];
+    try {
+      final first = Completer<void>();
+      home.add(HomeLoadRequested(forceRefresh: true, completer: first));
+      await first.future.timeout(const Duration(seconds: 3));
+      expect(ids(),
+          containsAll(['hidden-track', 'collab', 'keep', 'artist-meadow']));
+      final pending = Completer<void>();
+      home.add(HomeLoadRequested(forceRefresh: true, completer: pending));
+      await flush();
+      await rec.markNotInterested(hidden);
+      await rec.muteArtist('Meadow');
+      await flush();
+      expect(ids(), ['keep']);
+      expect((home.state as HomeLoaded).isRefreshing, isTrue);
+      refresh.complete(feed);
+      await pending.future.timeout(const Duration(seconds: 3));
+      expect(ids(), ['keep']);
+      expect((home.state as HomeLoaded).isRefreshing, isFalse);
+    } finally {
+      if (!refresh.isCompleted) refresh.complete(feed);
+      await home.close();
+      await rec.muteArtist('Meadow', muted: false);
+      await rec.onTrackFavorited(hidden, true);
+      await rec.onTrackFavorited(hidden, false);
+    }
+  });
+
+  test(
+      'mood refresh can promote a short discovery list and credits actual artists',
+      () async {
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(python, (call) async {
+      calls.add(call.method);
+      if (call.method == 'mood_mix') {
+        return jsonEncode([for (int i = 0; i < 14; i++) song('focus-$i')]);
+      }
+      if (call.method == 'set_playback_wakelock') return true;
+      return '[]';
+    });
+    final home = HomeBloc();
+    addTearDown(home.close);
+    Future<HomeLoaded> load() async {
+      final done = Completer<void>();
+      home.add(HomeLoadRequested(
+          mood: 'Focus', forceRefresh: true, completer: done));
+      await done.future.timeout(const Duration(seconds: 3));
+      return home.state as HomeLoaded;
+    }
+
+    final before = await load();
+    expect(before.activeMood, 'Focus');
+    expect(before.sections.first['tracks'], hasLength(12));
+    expect(before.sections.last['tracks'], hasLength(2));
+    final after = await load();
+    expect(after.sections.first['tracks'].first['videoId'], 'focus-12');
+    expect(after.sections.first['subtitle'], startsWith('Band focus-12'));
+    expect(calls.where((name) => name == 'mood_mix'), hasLength(2));
+    expect(calls, isNot(contains('get_home')));
+  });
+
+  test('new taste invalidates the shared affinity snapshot', () async {
+    final service = RecommenderService.instance;
+    await service.initializeAffinities();
+    queries.clear();
+    await service.initializeAffinities();
+    expect(queries.where((q) => q.contains('play_events')), isEmpty);
+    service.bumpTasteVersion();
+    await Future.wait(
+        [service.initializeAffinities(), service.initializeAffinities()]);
+    expect(queries.where((q) => q.contains('play_events')), hasLength(1));
+  });
+
+  test('slow artist cards fill in after the playable feed finishes refreshing',
+      () async {
+    final artist = Completer<String>();
+    messenger.setMockMethodCallHandler(python, (call) async {
+      if (call.method == 'get_home') {
+        return jsonEncode([
+          {
+            'title': 'Remote',
+            'tracks': [song('a'), song('b'), song('c')]
+          }
+        ]);
+      }
+      if (call.method == 'search') {
+        if (call.arguments['filter'] == 'artists') return artist.future;
+        return jsonEncode([song('local-pick')]);
+      }
+      if (call.method == 'set_playback_wakelock') return true;
+      return '[]';
+    });
+    final home = HomeBloc();
+    try {
+      final done = Completer<void>();
+      home.add(HomeLoadRequested(forceRefresh: true, completer: done));
+      await done.future.timeout(const Duration(seconds: 2));
+      final first = home.state as HomeLoaded;
+      expect(first.isRefreshing, isFalse);
+      expect(first.sections.first['layout'], 'quick_picks');
+      expect(first.sections.last['title'], 'Remote');
+      final filled = home.stream.firstWhere((s) =>
+          s is HomeLoaded &&
+          s.sections.any((row) => row['layout'] == 'artists'));
+      artist.complete(jsonEncode([
+        {'videoId': 'artist-page', 'title': 'Band local-pick', 'type': 'artist'}
+      ]));
+      final updated =
+          await filled.timeout(const Duration(seconds: 2)) as HomeLoaded;
+      expect(updated.sections.first, same(first.sections.first));
+      expect(updated.sections.last, same(first.sections.last));
+      expect(updated.isRefreshing, isFalse);
+    } finally {
+      if (!artist.isCompleted) artist.complete('[]');
+      await home.close();
+    }
+  });
+
+  test('history and download reads are shared and history writes invalidate',
+      () async {
+    final database = DatabaseService.instance;
+    await database.clearPlayHistory();
+    queries.clear();
+    final histories = await Future.wait([
+      database.getPlayHistory(),
+      database.getPlayHistory(),
+    ]);
+    expect(histories.first, same(histories.last));
+    expect(queries.where((q) => q.contains('play_history')), hasLength(1));
+    await database.addPlayHistory(song('history'));
+    expect(await database.getPlayHistory(), isNot(same(histories.first)));
+    await Future.wait([
+      database.getDownload('tap'),
+      database.getDownload('tap'),
+    ]);
+    expect(queries.where((q) => q.contains('downloads')).length,
+        lessThanOrEqualTo(1));
+  });
+
   test('old resolution cannot clear loading or start a newer selection',
       () async {
     resolutions['slow'] = Completer();
@@ -253,6 +480,80 @@ void main() {
     await flush();
     expect(player.played, ['selected']);
     expect(started, ['selected']);
+  });
+
+  test('repeated taps during buffering prepare the source and play only once',
+      () async {
+    final waiting = player.preparing['buffering'] = Completer<void>();
+    audio.add(AudioPlayQueue([song('buffering')]));
+    await flush();
+    audio.add(AudioPlayQueue([song('buffering')]));
+    await flush();
+    expect(player.prepared, ['buffering']);
+    waiting.complete();
+    await flush();
+    expect(player.played, ['buffering']);
+    expect(started, ['buffering']);
+  });
+
+  test('a tapped song bypasses two stalled preloads without resolving twice',
+      () async {
+    final release = Completer<void>();
+    final requests = <String>[];
+    messenger.setMockMethodCallHandler(python, (call) async {
+      if (call.method != 'get_stream_url') return true;
+      final id = call.arguments['videoId'] as String;
+      final background = call.arguments['preload'] == true;
+      requests.add('$id:$background');
+      if (background) await release.future;
+      return {'url': 'https://example.invalid/$id'};
+    });
+    final preloads = [
+      for (final id in ['p1', 'p2', 'tap-now', 'p4'])
+        PythonService.getStreamUrl(id, preload: true),
+    ];
+    try {
+      await flush();
+      expect(requests, ['p1:true', 'p2:true']);
+      final tapped = await PythonService.getStreamUrl('tap-now')
+          .timeout(const Duration(seconds: 1));
+      expect(tapped.data?['url'], 'https://example.invalid/tap-now');
+      expect(requests, ['p1:true', 'p2:true', 'tap-now:false']);
+    } finally {
+      release.complete();
+      await Future.wait(preloads);
+    }
+    expect(requests, ['p1:true', 'p2:true', 'tap-now:false', 'p4:true']);
+  });
+
+  test('lyrics follow seeks, boundaries and duplicate timestamps', () {
+    final times = [1, 3, 3, 8].map((s) => Duration(seconds: s)).toList();
+    expect(activeLyricIndex(times, Duration.zero), -1);
+    expect(activeLyricIndex(times, const Duration(seconds: 3)), 2);
+    expect(activeLyricIndex(times, const Duration(seconds: 12)), 3);
+    expect(activeLyricIndex(times, const Duration(seconds: 2)), 0);
+    expect(activeLyricIndex(const [], Duration.zero), -1);
+  });
+
+  test('replacing the queue drops obsolete background work before dispatch',
+      () async {
+    resolutions['slow-a'] = Completer<void>();
+    resolutions['slow-b'] = Completer<void>();
+    audio.add(AudioPlayQueue([
+      song('starting'),
+      song('slow-a'),
+      song('slow-b'),
+      song('obsolete'),
+    ]));
+    await flush();
+    expect(calls, ['starting', 'slow-a', 'slow-b']);
+    audio.add(AudioPlayQueue([song('replacement')]));
+    await flush();
+    expect(player.played.last, 'replacement');
+    resolutions['slow-a']!.complete();
+    resolutions['slow-b']!.complete();
+    await flush();
+    expect(calls, isNot(contains('obsolete')));
   });
 
   test('pause and clear during resolution prevent unintended playback',

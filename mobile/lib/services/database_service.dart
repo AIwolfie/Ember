@@ -7,12 +7,15 @@ class DatabaseService {
   static final DatabaseService instance = DatabaseService._init();
   static Future<Database>? _opening;
 
-  List<Map<String, String>>? _favoritesCache;
-  List<Map<String, String>>? _playHistoryCache;
+  // The library and all recommendation shelves read the same snapshots.
+  // Invalidate on writes, including writes made while a read is pending.
+  final _trackLists = <String, Future<List<Map<String, String>>>>{};
   Set<String>? _mutedArtistsCache;
   Set<String>? _suppressedIdsCache;
   Map<String, Map<String, dynamic>>? _trackStatsCache;
   Map<String, Map<String, dynamic>>? _downloadsByIdCache;
+  Future<List<Map<String, dynamic>>>? _downloadsSnapshot;
+  final _pendingDownloads = <String, Future<Map<String, dynamic>?>>{};
   final Set<String> _notDownloaded = {};
 
   DatabaseService._init();
@@ -177,6 +180,8 @@ class DatabaseService {
         },
         conflictAlgorithm: ConflictAlgorithm.replace);
     _notDownloaded.remove(videoId);
+    _downloadsSnapshot = null;
+    _pendingDownloads.remove(videoId);
     _downloadsByIdCache?[videoId] = {
       'filePath': filePath,
       'trackData': Map<String, String>.from(track),
@@ -187,6 +192,8 @@ class DatabaseService {
     final db = await instance.database;
     await db.delete('downloads', where: 'videoId = ?', whereArgs: [videoId]);
     _downloadsByIdCache?.remove(videoId);
+    _downloadsSnapshot = null;
+    _pendingDownloads.remove(videoId);
   }
 
   Future<Map<String, dynamic>?> getDownload(String videoId) async {
@@ -195,6 +202,23 @@ class DatabaseService {
       return cache[videoId];
     }
     if (_notDownloaded.contains(videoId)) return null;
+    final pending = _pendingDownloads[videoId];
+    if (pending != null) return pending;
+    final read = _readDownload(videoId);
+    _pendingDownloads[videoId] = read;
+    try {
+      final result = await read;
+      if (result == null && identical(_pendingDownloads[videoId], read)) {
+        if (_notDownloaded.length >= 128) _notDownloaded.remove(_notDownloaded.first);
+        _notDownloaded.add(videoId);
+      }
+      return result;
+    } finally {
+      if (identical(_pendingDownloads[videoId], read)) _pendingDownloads.remove(videoId);
+    }
+  }
+
+  Future<Map<String, dynamic>?> _readDownload(String videoId) async {
     final db = await instance.database;
     final res = await db.query(
       'downloads',
@@ -209,35 +233,39 @@ class DatabaseService {
         ),
       };
     }
-    // The playback lookup may immediately follow a speculative lookup.
-    // A completed download invalidates its miss above.
-    if (_notDownloaded.length >= 128) _notDownloaded.remove(_notDownloaded.first);
-    _notDownloaded.add(videoId);
     return null;
   }
 
   Future<List<Map<String, dynamic>>> getAllDownloads() async {
+    final snapshot = _downloadsSnapshot ??= _readAllDownloads();
+    try {
+      final list = await snapshot;
+      if (identical(_downloadsSnapshot, snapshot) && _downloadsByIdCache == null) {
+        _downloadsByIdCache = {
+          for (final row in list)
+            if (row['trackData']['videoId'] case String id when id.isNotEmpty)
+              id: row,
+        };
+        _notDownloaded.clear();
+      }
+      return list;
+    } catch (_) {
+      if (identical(_downloadsSnapshot, snapshot)) _downloadsSnapshot = null;
+      rethrow;
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _readAllDownloads() async {
     final db = await instance.database;
     final res = await db.query('downloads', orderBy: 'timestamp DESC');
-    final list = res.map((e) {
-      return {
+    return List.unmodifiable(res.map((e) {
+      return Map<String, dynamic>.unmodifiable({
         'filePath': e['filePath'],
-        'trackData': Map<String, String>.from(
+        'trackData': Map<String, String>.unmodifiable(
           jsonDecode(e['trackData'] as String),
         ),
-      };
-    }).toList();
-    final map = <String, Map<String, dynamic>>{};
-    for (final item in list) {
-      final track = item['trackData'] as Map<String, String>;
-      final vId = track['videoId'] ?? '';
-      if (vId.isNotEmpty) {
-        map[vId] = item;
-      }
-    }
-    _downloadsByIdCache = map;
-    _notDownloaded.clear();
-    return list;
+      });
+    }));
   }
 
   // --- Search History ---
@@ -286,7 +314,7 @@ class DatabaseService {
           'timestamp': DateTime.now().millisecondsSinceEpoch,
         },
         conflictAlgorithm: ConflictAlgorithm.replace);
-    _playHistoryCache = null;
+    _trackLists.remove('play_history');
 
     // Keep last 200 unique tracks so taste decay & listen-again have room
     final count = Sqflite.firstIntValue(
@@ -301,20 +329,26 @@ class DatabaseService {
     }
   }
 
-  Future<List<Map<String, String>>> getPlayHistory() async {
-    if (_playHistoryCache != null) {
-      return _playHistoryCache!.map((e) => Map<String, String>.from(e)).toList();
+  Future<List<Map<String, String>>> getPlayHistory() => _trackList('play_history');
+
+  Future<List<Map<String, String>>> _trackList(String table) async {
+    final snapshot = _trackLists[table] ??= _readTrackList(table);
+    try {
+      return await snapshot;
+    } catch (_) {
+      if (identical(_trackLists[table], snapshot)) _trackLists.remove(table);
+      rethrow;
     }
+  }
+
+  Future<List<Map<String, String>>> _readTrackList(String table) async {
     final db = await instance.database;
-    final res = await db.query('play_history', orderBy: 'timestamp DESC');
-    final list = res.map((e) {
-      final track =
-          Map<String, String>.from(jsonDecode(e['trackData'] as String));
-      track['timestamp'] = (e['timestamp'] ?? '').toString();
-      return track;
-    }).toList();
-    _playHistoryCache = list;
-    return list.map((e) => Map<String, String>.from(e)).toList();
+    final rows = await db.query(table, orderBy: 'timestamp DESC');
+    return List.unmodifiable(rows.map((row) {
+      final track = jsonDecode(row['trackData'] as String) as Map;
+      if (table == 'play_history') track['timestamp'] = (row['timestamp'] ?? '').toString();
+      return Map<String, String>.unmodifiable(track);
+    }));
   }
 
   // --- Implicit Telemetry & Feedback (V2) ---
@@ -541,7 +575,7 @@ class DatabaseService {
   Future<void> clearPlayHistory() async {
     final db = await instance.database;
     await db.delete('play_history');
-    _playHistoryCache = null;
+    _trackLists.remove('play_history');
   }
 
   Future<void> clearAllPlaybackData() async {
@@ -556,7 +590,7 @@ class DatabaseService {
         whereArgs: ['cache_built_home_v2'],
       );
     });
-    _playHistoryCache = null;
+    _trackLists.remove('play_history');
     _trackStatsCache = null;
   }
 
@@ -620,21 +654,10 @@ class DatabaseService {
         'timestamp': DateTime.now().millisecondsSinceEpoch,
       });
     }
-    _favoritesCache = null;
+    _trackLists.remove('favorites');
   }
 
-  Future<List<Map<String, String>>> getFavorites() async {
-    if (_favoritesCache != null) {
-      return _favoritesCache!.map((e) => Map<String, String>.from(e)).toList();
-    }
-    final db = await instance.database;
-    final res = await db.query('favorites', orderBy: 'timestamp DESC');
-    final list = res.map((e) {
-      return Map<String, String>.from(jsonDecode(e['trackData'] as String));
-    }).toList();
-    _favoritesCache = list;
-    return list.map((e) => Map<String, String>.from(e)).toList();
-  }
+  Future<List<Map<String, String>>> getFavorites() => _trackList('favorites');
 
   // --- Playlists ---
   Future<void> createPlaylist(String name) async {

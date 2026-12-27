@@ -20,6 +20,12 @@ class PermanentStreamFailure implements Exception {
   const PermanentStreamFailure();
 }
 
+class _StreamRequest {
+  _StreamRequest(this.preload);
+  bool preload;
+  late final Future<Result<Map<String, String?>>> result;
+}
+
 class PythonService {
   static const MethodChannel _channel = MethodChannel(
     'com.example.ember/python',
@@ -48,8 +54,11 @@ class PythonService {
       _playlistMemCache = {};
 
   // In-flight request deduplication maps
-  static final Map<String, Future<Result<Map<String, String?>>>>
-      _inflightStreams = {};
+  static final _inflightStreams = <String, _StreamRequest>{};
+  // Match Android's two background workers. Keep the backlog here so a
+  // tapped song can move to a foreground worker before native dispatch.
+  static int _runningPreloads = 0;
+  static final _waitingPreloads = <String, Completer<bool>>{};
   static final Map<String, Future<Result<List<Map<String, String>>>>>
       _inflightSearches = {};
   static final Map<String, Future<Result<List<Map<String, String>>>>>
@@ -76,12 +85,6 @@ class PythonService {
     );
   }
 
-  static void clearFeedCaches() {
-    _similarMemCache.clear();
-    _relatedMemCache.clear();
-    _moodMixMemCache.clear();
-  }
-
   static List<Map<String, String>> _decodeSongList(dynamic raw) {
     final List<dynamic> decoded;
     if (raw is String) {
@@ -102,7 +105,7 @@ class PythonService {
 
   static final _spaces = RegExp(r'\s+');
 
-  static String _searchKey(String query, String? filterType) =>
+  static String searchKey(String query, String? filterType) =>
       '${(filterType ?? 'all').toLowerCase()}::${query.trim().replaceAll(_spaces, ' ').toLowerCase()}';
 
   /// Reuse already fetched catalogue metadata for instant prefix and
@@ -125,7 +128,7 @@ class PythonService {
     String query, {
     String? filterType,
   }) {
-    final key = _searchKey(query, filterType);
+    final key = searchKey(query, filterType);
     final entry = _searchMemCache[key];
     if (entry != null && entry.isValid) {
       return entry.value;
@@ -141,7 +144,7 @@ class PythonService {
     final cleanQuery = query.trim().replaceAll(_spaces, ' ');
     if (cleanQuery.isEmpty) return const Success([]);
 
-    final key = _searchKey(cleanQuery, filterType);
+    final key = searchKey(cleanQuery, filterType);
     final cached = _searchMemCache[key];
     if (cached != null && cached.isValid) {
       return Success(cached.value);
@@ -234,10 +237,21 @@ class PythonService {
   static Future<void> invalidateStreamUrl(String videoId) async {
     _streamMemCache.remove(videoId);
     _inflightStreams.remove(videoId);
+    _waitingPreloads.remove(videoId)?.complete(false);
     try {
       await DatabaseService.instance.deleteCache('stream_url_$videoId');
     } catch (e) {
       debugPrint('Stream cache delete failed: $e');
+    }
+  }
+
+  /// Drop only work that hasn't reached an Android worker. Already running
+  /// lookups can still warm the URL cache for a later tap.
+  static void discardQueuedPreloads({String? keep}) {
+    for (final id in _waitingPreloads.keys.toList()) {
+      if (id == keep) continue;
+      _inflightStreams.remove(id);
+      _waitingPreloads.remove(id)!.complete(false);
     }
   }
 
@@ -289,17 +303,23 @@ class PythonService {
     }
 
     final inflight = _inflightStreams[videoId];
-    if (!forceRefresh && inflight != null) {
-      return inflight;
+    if (inflight != null) {
+      if (!preload || forceRefresh) {
+        inflight.preload = false;
+        _waitingPreloads.remove(videoId)?.complete(false);
+      }
+      if (!forceRefresh) return inflight.result;
     }
 
     // Only the latest request may populate or remove an entry. A refresh
     // can overtake a disk read or a speculative queue load for the same ID.
-    late final Future<Result<Map<String, String?>>> future;
-    bool current() => identical(_inflightStreams[videoId], future);
-    future = (() async {
+    final request = _StreamRequest(preload);
+    _inflightStreams[videoId] = request;
+    bool current() => identical(_inflightStreams[videoId], request);
+    request.result = (() async {
       final db = DatabaseService.instance;
       final cacheKey = 'stream_url_$videoId';
+      var ownsPreloadSlot = false;
       try {
         if (!forceRefresh) {
           try {
@@ -320,9 +340,19 @@ class PythonService {
           if (!current()) return const Failure<Map<String, String?>>('Stream request replaced.');
         }
 
+        if (request.preload) {
+          if (_runningPreloads < 2) {
+            _runningPreloads++;
+            ownsPreloadSlot = true;
+          } else {
+            final turn = _waitingPreloads[videoId] = Completer<bool>();
+            ownsPreloadSlot = await turn.future;
+            if (!current()) return const Failure<Map<String, String?>>('Stream request replaced.');
+          }
+        }
         final Map<dynamic, dynamic> result = await _channel.invokeMethod(
           'get_stream_url',
-          {'videoId': videoId, 'forceRefresh': forceRefresh, 'preload': preload},
+          {'videoId': videoId, 'forceRefresh': forceRefresh, 'preload': ownsPreloadSlot},
         ).timeout(const Duration(seconds: 15));
         final data = result.map(
           (key, value) => MapEntry(key.toString(), value?.toString()),
@@ -349,11 +379,18 @@ class PythonService {
         return Failure<Map<String, String?>>("Failed to resolve audio.", e);
       } finally {
         if (current()) _inflightStreams.remove(videoId);
+        if (ownsPreloadSlot) {
+          if (_waitingPreloads.isEmpty) {
+            _runningPreloads--;
+          } else {
+            // Transfer the slot directly so another arrival cannot take it.
+            _waitingPreloads.remove(_waitingPreloads.keys.first)!.complete(true);
+          }
+        }
       }
     })();
 
-    _inflightStreams[videoId] = future;
-    return future;
+    return request.result;
   }
 
   static List<Map<String, dynamic>>? _decodeHomePayload(
@@ -388,29 +425,28 @@ class PythonService {
 
   static Future<Result<List<Map<String, dynamic>>>> getHome({
     bool forceRefresh = false,
-    List<String>? recentIds,
   }) async {
     final db = DatabaseService.instance;
-
+    final pending = _inflightHome;
+    if (pending != null) return pending;
     if (!forceRefresh) {
-      final cachedString = await db.getCache(_homeCacheKey);
-      if (cachedString != null) {
-        final cached = _decodeHomePayload(cachedString, enforceTtl: true);
-        if (cached != null && cached.isNotEmpty) {
-          return Success(cached);
+      try {
+        final cachedString = await db.getCache(_homeCacheKey);
+        if (cachedString != null) {
+          final cached = _decodeHomePayload(cachedString, enforceTtl: true);
+          if (cached != null && cached.isNotEmpty) return Success(cached);
         }
+      } catch (e) {
+        debugPrint('Home cache read failed: $e');
       }
-    }
-
-    if (!forceRefresh && _inflightHome != null) {
-      return _inflightHome!;
+      // Another load can start while the disk read yields.
+      if (_inflightHome != null) return _inflightHome!;
     }
 
     final Future<Result<List<Map<String, dynamic>>>> future = (() async {
       try {
-        final String result = await _channel.invokeMethod('get_home', {
-          'recent_ids_str': recentIds != null ? recentIds.join(',') : '',
-        }).timeout(const Duration(seconds: 8));
+        final String result = await _channel.invokeMethod('get_home')
+            .timeout(const Duration(seconds: 8));
         final List<dynamic> decoded = jsonDecode(result);
         final data = decoded
             .whereType<Map>()
@@ -424,12 +460,12 @@ class PythonService {
               'timestamp': DateTime.now().millisecondsSinceEpoch,
               'data': data,
             }),
-          ),
+          ).catchError((Object e) => debugPrint('Home cache write failed: $e')),
         );
         return Success<List<Map<String, dynamic>>>(data);
       } catch (e) {
         debugPrint("Error in getHome: $e");
-        final cachedString = await db.getCache(_homeCacheKey);
+        final cachedString = await db.getCache(_homeCacheKey).catchError((Object _) => null);
         if (cachedString != null) {
           final cached = _decodeHomePayload(cachedString, enforceTtl: false);
           if (cached != null && cached.isNotEmpty) {

@@ -64,6 +64,8 @@ class DownloadState {
 }
 
 class DownloadBloc extends Bloc<DownloadEvent, DownloadState> {
+  int _libraryRevision = 0;
+  bool _libraryLoaded = false;
   final _dio = Dio(
     BaseOptions(
       connectTimeout: const Duration(seconds: 20),
@@ -84,21 +86,34 @@ class DownloadBloc extends Bloc<DownloadEvent, DownloadState> {
     DownloadLoadAllEvent event,
     Emitter<DownloadState> emit,
   ) async {
+    final revision = ++_libraryRevision;
     final rawDownloads = await DatabaseService.instance.getAllDownloads();
     final validDownloads = <Map<String, dynamic>>[];
     final completedMap = <String, String>{};
-    for (var d in rawDownloads) {
-      final track = d['trackData'] as Map<String, String>;
-      final vId = track['videoId'] ?? '';
-      final filePath = d['filePath'] as String? ?? '';
-      if (vId.isNotEmpty && filePath.isNotEmpty && File(filePath).existsSync()) {
-        completedMap[vId] = filePath;
-        validDownloads.add(d);
-      } else if (vId.isNotEmpty) {
-        await DatabaseService.instance.removeDownload(vId);
+    // Search can trigger the first scan. Keep filesystem I/O off the UI
+    // thread and limit pending checks for very large offline libraries.
+    const batchSize = 16;
+    for (var start = 0; start < rawDownloads.length; start += batchSize) {
+      final batch = rawDownloads.skip(start).take(batchSize).toList();
+      final exists = await Future.wait(batch.map((row) async {
+        final path = row['filePath'] as String? ?? '';
+        return path.isNotEmpty && await File(path).exists();
+      }));
+      for (var i = 0; i < batch.length; i++) {
+        if (isClosed || revision != _libraryRevision) return;
+        final row = batch[i];
+        final id = (row['trackData'] as Map<String, String>)['videoId'] ?? '';
+        if (id.isEmpty) continue;
+        if (exists[i]) {
+          completedMap[id] = row['filePath'] as String;
+          validDownloads.add(row);
+        } else {
+          await DatabaseService.instance.removeDownload(id);
+        }
       }
     }
-    if (!isClosed) {
+    if (!isClosed && revision == _libraryRevision) {
+      _libraryLoaded = true;
       emit(state.copyWith(completed: completedMap, downloadedTracks: validDownloads));
     }
   }
@@ -172,13 +187,15 @@ class DownloadBloc extends Bloc<DownloadEvent, DownloadState> {
           );
         } catch (e) {
           final partial = File(filePath);
-          if (partial.existsSync()) {
-            partial.deleteSync();
+          if (await partial.exists()) {
+            await partial.delete();
           }
           rethrow;
         }
 
         await DatabaseService.instance.addDownload(track, filePath);
+        if (isClosed) return;
+        _libraryRevision++;
 
         final finalProgress = Map<String, double>.from(state.progress);
         finalProgress.remove(videoId);
@@ -186,18 +203,17 @@ class DownloadBloc extends Bloc<DownloadEvent, DownloadState> {
         final finalCompleted = Map<String, String>.from(state.completed);
         finalCompleted[videoId] = filePath;
 
-        final downloads = await DatabaseService.instance.getAllDownloads();
-
-        // Ensure we invoke emit safely
-        if (!isClosed) {
-          emit(
-            state.copyWith(
-              progress: finalProgress,
-              completed: finalCompleted,
-              downloadedTracks: downloads,
-            ),
-          );
-        }
+        // Update the validated list directly. Rescan only if this write
+        // overtook the first scan, which may still contain older files.
+        emit(state.copyWith(
+          progress: finalProgress,
+          completed: finalCompleted,
+          downloadedTracks: [
+            {'trackData': track, 'filePath': filePath},
+            ...state.downloadedTracks.where((d) => d['trackData']['videoId'] != videoId),
+          ],
+        ));
+        if (!_libraryLoaded) add(DownloadLoadAllEvent());
       } catch (e) {
         _failDownload(videoId);
       }
@@ -239,12 +255,20 @@ class DownloadBloc extends Bloc<DownloadEvent, DownloadState> {
     final dbDownload = await DatabaseService.instance.getDownload(videoId);
     if (dbDownload != null) {
       final file = File(dbDownload['filePath'] as String);
-      if (file.existsSync()) {
-        file.deleteSync();
+      if (await file.exists()) {
+        await file.delete();
       }
     }
 
     await DatabaseService.instance.removeDownload(videoId);
-    add(DownloadLoadAllEvent());
+    if (isClosed) return;
+    _libraryRevision++;
+    emit(state.copyWith(
+      completed: {...state.completed}..remove(videoId),
+      downloadedTracks: state.downloadedTracks
+          .where((d) => d['trackData']['videoId'] != videoId)
+          .toList(),
+    ));
+    if (!_libraryLoaded) add(DownloadLoadAllEvent());
   }
 }

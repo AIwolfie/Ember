@@ -13,18 +13,22 @@ class RecommenderService {
 
   static final RegExp _topicRegex =
       RegExp(r'\s*-\s*Topic$', caseSensitive: false);
+  static final _spaces = RegExp(r'\s+');
+  static final _artistParts = <String, List<String>>{};
   static final RegExp _splitRegex = RegExp(
     r'\s*(?:,|&|\bfeat\.?|\bft\.?|\bwith\b|\bx\b)\s*',
     caseSensitive: false,
   );
   static final RegExp _bracketedTagRegex = RegExp(
-    r'\s*[\(\[][^\)\]]*(?:official|video|audio|lyric|lyrics|visualizer|hd|4k|hq|remaster|remastered|version|explicit|clean|prod\.?|feat\.?|ft\.?)[^\)\]]*[\)\]]',
+    r'\s*[\(\[][^\)\]]*(?:official|video|audio|lyric|lyrics|visualizer|hd|4k|hq|remaster|remastered|explicit|clean|prod\.?|feat\.?|ft\.?)[^\)\]]*[\)\]]',
     caseSensitive: false,
   );
   static final RegExp _trailingTagRegex = RegExp(
     r'\s*[-–|]\s*(?:official\s+(?:music\s+)?video|official\s+audio|lyric\s+video|lyrics|audio|remastered).*$',
     caseSensitive: false,
   );
+  static final _recordingTag = RegExp(
+      r'\b(live|remix|acoustic|instrumental|cover|demo|unplugged|slowed|sped up)\b');
   static final RegExp _derivativeRegex = RegExp(
     r'\b(?:slowed|reverb|sped\s*up|nightcore|8d\s*audio|karaoke|instrumental|cover|chipmunk|bass\s*boosted|lo-?fi\s*flip|live\s+(?:at|from|session))\b',
     caseSensitive: false,
@@ -59,8 +63,24 @@ class RecommenderService {
   Future<void>? _initialization;
   int _profileRevision = 0;
   int _tasteVersion = 0;
+  int _loadedTasteVersion = -1;
+  DateTime? _affinitiesLoadedAt;
   int _lastProfiledEventCount = -1;
   int _lastProfiledLatestTs = -1;
+
+  // Home listens only for explicit changes. Normal playback should never
+  // rearrange a feed while someone is browsing it.
+  final feedbackChanges = ValueNotifier<int>(0);
+
+  Future<void> loadFeedback() async {
+    final db = DatabaseService.instance;
+    final revision = feedbackChanges.value;
+    final (hidden, muted) =
+        await (db.getSuppressedVideoIds(), db.getMutedArtists()).wait;
+    if (revision != feedbackChanges.value) return;
+    _suppressedIds = hidden;
+    _mutedArtists = muted;
+  }
 
   int get tasteVersion => _tasteVersion;
   Set<String> get suppressedIds => Set.unmodifiable(_suppressedIds);
@@ -76,6 +96,9 @@ class RecommenderService {
   }
 
   static List<String> splitArtists(String? raw) {
+    if (raw == null || raw.isEmpty) return const [];
+    final cached = _artistParts[raw];
+    if (cached != null) return cached;
     final base = normalizeArtist(raw);
     if (base.isEmpty) return const [];
     final parts = base.split(_splitRegex);
@@ -88,19 +111,31 @@ class RecommenderService {
         out.add(clean);
       }
     }
-    return out.isNotEmpty ? out : [base];
+    if (_artistParts.length >= 512) {
+      _artistParts.remove(_artistParts.keys.first);
+    }
+    return _artistParts[raw] = List.unmodifiable(out.isNotEmpty ? out : [base]);
   }
 
   /// Canonical key for deduplicating different uploads/versions of the same track.
   static String normalizeTrackKey(String? title, String? artist) {
     var t = (title ?? '').toLowerCase();
-    t = t.replaceAll(_bracketedTagRegex, '');
+    t = t.replaceAllMapped(_bracketedTagRegex, (match) {
+      final tag = match[0]!;
+      return _recordingTag.hasMatch(tag) ? tag : '';
+    });
     t = t.replaceAll(_trailingTagRegex, '');
-    t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
-    final primaryArtist =
-        splitArtists(artist).firstOrNull?.toLowerCase() ?? '';
+    t = t.replaceAll(_spaces, ' ').trim();
+    final primaryArtist = splitArtists(artist).firstOrNull?.toLowerCase() ?? '';
     return '$t|$primaryArtist';
   }
+
+  static String featuredArtists(Iterable<Map<String, String>> tracks) => tracks
+      .map((t) => splitArtists(t['artist']).firstOrNull)
+      .whereType<String>()
+      .toSet()
+      .take(3)
+      .join(', ');
 
   static bool isDerivativeVariant(String? title) {
     if (title == null || title.isEmpty) return false;
@@ -124,15 +159,25 @@ class RecommenderService {
   }
 
   /// Rebuild local artist affinities, engagement stats, and taste graph.
-  Future<void> initializeAffinities() =>
-      _initialization ??= _loadAffinities().whenComplete(() => _initialization = null);
+  Future<void> initializeAffinities() {
+    final pending = _initialization;
+    if (pending != null) return pending;
+    final loadedAt = _affinitiesLoadedAt;
+    if (_loadedTasteVersion == _tasteVersion &&
+        loadedAt != null &&
+        DateTime.now().difference(loadedAt) < const Duration(minutes: 15)) {
+      return Future.value();
+    }
+    return _initialization =
+        _loadAffinities().whenComplete(() => _initialization = null);
+  }
 
   Future<void> _loadAffinities() async {
     final db = DatabaseService.instance;
-
+    final version = _tasteVersion;
     final now = DateTime.now().millisecondsSinceEpoch;
 
-    // Fetch all required local tables concurrently instead of 8 sequential awaits
+    // Load the small feedback snapshot independently from the taste profile.
     final results = await Future.wait<dynamic>([
       db.getCache('onboarding_artists'),
       db.getPlayEvents(limit: 500),
@@ -140,8 +185,7 @@ class RecommenderService {
       db.getFavorites(),
       db.getAllPlaylists(),
       db.getTrackStatsMap(),
-      db.getSuppressedVideoIds(),
-      db.getMutedArtists(),
+      loadFeedback(),
     ]);
 
     _artistAffinityCache.clear();
@@ -152,8 +196,6 @@ class RecommenderService {
     final favorites = results[3] as List<Map<String, String>>;
     final playlists = results[4] as Map<String, List<Map<String, String>>>;
     _trackStatsCache = results[5] as Map<String, Map<String, dynamic>>;
-    _suppressedIds = results[6] as Set<String>;
-    _mutedArtists = results[7] as Set<String>;
 
     // 1. Load persisted cold-start onboarding picks (with strong baseline boost)
     try {
@@ -219,6 +261,8 @@ class RecommenderService {
     }
 
     _isInitialized = true;
+    _loadedTasteVersion = version;
+    _affinitiesLoadedAt = DateTime.now();
 
     // 4. Build multi-dimensional taste profile in Python background thread only when events changed
     final profileSource = events.isNotEmpty
@@ -232,11 +276,10 @@ class RecommenderService {
                 })
             .toList();
     final latestTs = profileSource.isNotEmpty
-        ? (int.tryParse(
-                (profileSource.first['startedAt'] ??
-                        profileSource.first['timestamp'] ??
-                        '0')
-                    .toString()) ??
+        ? (int.tryParse((profileSource.first['startedAt'] ??
+                    profileSource.first['timestamp'] ??
+                    '0')
+                .toString()) ??
             0)
         : 0;
     if (profileSource.isNotEmpty &&
@@ -244,12 +287,14 @@ class RecommenderService {
             latestTs != _lastProfiledLatestTs)) {
       _lastProfiledEventCount = profileSource.length;
       _lastProfiledLatestTs = latestTs;
-      unawaited(_buildTasteProfileInBackground(profileSource, ++_profileRevision));
+      unawaited(
+          _buildTasteProfileInBackground(profileSource, ++_profileRevision));
     }
   }
 
   Future<void> _buildTasteProfileInBackground(
-    List<Map<String, dynamic>> events, int revision,
+    List<Map<String, dynamic>> events,
+    int revision,
   ) async {
     if (events.isEmpty) return;
     try {
@@ -269,8 +314,7 @@ class RecommenderService {
               v.forEach((k2, v2) {
                 if (v2 is num) {
                   final k2Lower = k2.toString().toLowerCase();
-                  _artistDisplayNames.putIfAbsent(
-                      k2Lower, () => k2.toString());
+                  _artistDisplayNames.putIfAbsent(k2Lower, () => k2.toString());
                   edges[k2Lower] = v2.toDouble();
                 }
               });
@@ -372,7 +416,9 @@ class RecommenderService {
 
     final ratio = playedMs / (durationMs > 0 ? durationMs : 180000);
     final skippedEarly = DatabaseService.skippedEarly(playedMs, durationMs);
-    if (updated != null) _trackStatsCache[updated['videoId'] as String] = updated;
+    if (updated != null) {
+      _trackStatsCache[updated['videoId'] as String] = updated;
+    }
 
     for (final artist in splitArtists(track['artist'])) {
       if (skippedEarly) {
@@ -398,10 +444,12 @@ class RecommenderService {
       _addArtistScore(artist, -2.0);
     }
     _tasteVersion++;
+    feedbackChanges.value++;
   }
 
   Future<void> muteArtist(String rawArtist, {bool muted = true}) async {
-    final primary = splitArtists(rawArtist).firstOrNull ?? normalizeArtist(rawArtist);
+    final primary =
+        splitArtists(rawArtist).firstOrNull ?? normalizeArtist(rawArtist);
     if (primary.isEmpty) return;
     await DatabaseService.instance.setArtistMuted(primary, muted);
     final key = primary.toLowerCase();
@@ -412,10 +460,13 @@ class RecommenderService {
       _mutedArtists.remove(key);
     }
     _tasteVersion++;
+    feedbackChanges.value++;
   }
 
   bool isArtistMuted(String rawArtist) {
-    return splitArtists(rawArtist).any((a) => _mutedArtists.contains(a.toLowerCase()));
+    return _mutedArtists.isNotEmpty &&
+        splitArtists(rawArtist)
+            .any((a) => _mutedArtists.contains(a.toLowerCase()));
   }
 
   List<MapEntry<String, double>> getTopArtistAffinityEntries({int limit = 5}) {
@@ -479,9 +530,7 @@ class RecommenderService {
 
     bool tryAdd(Map<String, String> track) {
       final id = track['videoId'] ?? '';
-      if (id.isEmpty ||
-          usedIds.contains(id) ||
-          _suppressedIds.contains(id)) {
+      if (id.isEmpty || usedIds.contains(id) || _suppressedIds.contains(id)) {
         return false;
       }
       final primaryArtist =
@@ -489,7 +538,7 @@ class RecommenderService {
       if (isArtistMuted(track['artist'] ?? '')) {
         return false;
       }
-      if (_frequentlySkipped(id)) return false;
+      if (_unsuitableAnchor(id)) return false;
       if (primaryArtist.isNotEmpty && usedArtists.contains(primaryArtist)) {
         return false;
       }
@@ -499,7 +548,7 @@ class RecommenderService {
       return true;
     }
 
-    // 1. Most recent enjoyed track (not early-skipped)
+    // 1. Prefer recent listening without anchoring on a lone accidental play.
     for (final t in history.take(12)) {
       if (tryAdd(t)) break;
     }
@@ -558,10 +607,31 @@ class RecommenderService {
     return seeds;
   }
 
-  bool _frequentlySkipped(String id) {
+  // Skip-only history is not evidence for a replay or a seed. These songs
+  // remain eligible as discovery candidates with a recoverable penalty.
+  bool _unsuitableAnchor(String id) {
     final stats = _trackStatsCache[id];
-    return (stats?['earlySkipCount'] as int? ?? 0) >
-        (stats?['completeCount'] as int? ?? 0) && !_favoriteIds.contains(id);
+    if (stats == null || _favoriteIds.contains(id)) return false;
+    final plays = stats['playCount'] as int? ?? 0;
+    if (plays > 0 && (stats['earlySkipCount'] as int? ?? 0) >= plays) {
+      return true;
+    }
+    return skipPenalty(stats, DateTime.now().millisecondsSinceEpoch) >= 20;
+  }
+
+  /// The counters are cumulative, with only a last-play timestamp. Use it as
+  /// a proxy for evidence age. Two recent skips and no completions cost one
+  /// strong source vote. No amount of implicit feedback is a permanent ban.
+  static double skipPenalty(Map<String, dynamic> stats, int nowMs) {
+    final skips = (stats['earlySkipCount'] as int?) ?? 0;
+    if (skips <= 0) return 0;
+    final completes = (stats['completeCount'] as int?) ?? 0;
+    final last = (stats['lastPlayedAt'] as int?) ?? 0;
+    final days = last <= 0
+        ? 0.0
+        : math.max(0, nowMs - last) / Duration.millisecondsPerDay;
+    final strength = skips / (skips + 2 * completes + 2);
+    return 48 * strength * math.pow(0.5, days / 45);
   }
 
   /// Preserve source order for ranking. Give other sources a short grace
@@ -573,13 +643,15 @@ class RecommenderService {
     Duration budget = const Duration(seconds: 5),
   }) async {
     if (requests.isEmpty) return [];
-    final slots = List<List<Map<String, String>>?>.filled(requests.length, null);
+    final slots =
+        List<List<Map<String, String>>?>.filled(requests.length, null);
     final done = Completer<void>();
     final ids = <String>{};
     var remaining = requests.length;
     void finish() {
       if (!done.isCompleted) done.complete();
     }
+
     final deadline = Timer(budget, finish);
     Timer? graceTimer;
     for (var i = 0; i < requests.length; i++) {
@@ -589,7 +661,8 @@ class RecommenderService {
         final tracks = result.data;
         if (tracks == null || tracks.isEmpty) return;
         slots[index] = tracks;
-        ids.addAll(tracks.map((t) => t['videoId'] ?? '').where((id) => id.isNotEmpty));
+        ids.addAll(
+            tracks.map((t) => t['videoId'] ?? '').where((id) => id.isNotEmpty));
         if (ids.length >= minimum) graceTimer ??= Timer(grace, finish);
       }, onError: (Object e) {
         debugPrint('Recommendation source unavailable: $e');
@@ -611,19 +684,14 @@ class RecommenderService {
     Set<String>? excludeIds,
     int limit = 30,
     bool includeRelatedGraph = true,
+    String? anchorArtist,
+    Set<String> previousPicks = const {},
     bool forHome = false,
   }) async {
     if (!_isInitialized) await initializeAffinities();
 
     final db = DatabaseService.instance;
-    final localMeta = await Future.wait<dynamic>([
-      db.getPlayHistory(),
-      db.getSuppressedVideoIds(),
-      db.getMutedArtists(),
-    ]);
-    final playHistory = localMeta[0] as List<Map<String, String>>;
-    _suppressedIds = localMeta[1] as Set<String>;
-    _mutedArtists = localMeta[2] as Set<String>;
+    final playHistory = await db.getPlayHistory();
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final cooldownMs = forHome ? (45 * 60 * 1000) : (2 * 60 * 60 * 1000);
@@ -648,8 +716,11 @@ class RecommenderService {
 
     // Stage 1: Multi-source Candidate Generation (each seed keeps its own ranked list)
     final List<List<Map<String, String>>> sourceLists = [];
-    final cleanSeeds =
-        seedIds.where((s) => s.isNotEmpty && s != 'default' && !_suppressedIds.contains(s)).toSet().toList();
+    final cleanSeeds = seedIds
+        .where((s) =>
+            s.isNotEmpty && s != 'default' && !_suppressedIds.contains(s))
+        .toSet()
+        .toList();
 
     try {
       if (cleanSeeds.isEmpty) {
@@ -670,14 +741,18 @@ class RecommenderService {
         sourceLists.addAll(await collectSources(fallbackFutures));
       } else {
         final futures = <Future<Result<List<Map<String, String>>>>>[
-          ...cleanSeeds.take(forHome ? 2 : 3).map((id) => PythonService.similar(id)),
+          ...cleanSeeds
+              .take(forHome ? 2 : 3)
+              .map((id) => PythonService.similar(id)),
           if (includeRelatedGraph)
             PythonService.relatedTracks(cleanSeeds.first, limit: 24),
         ];
 
         // On Home, anchor with top artist so favorite artists stay represented
         if (forHome) {
-          final topArtists = getTopArtistNames(limit: 1);
+          final topArtists = anchorArtist == null
+              ? getTopArtistNames(limit: 1)
+              : [anchorArtist];
           for (final a in topArtists) {
             futures.add(PythonService.search(a, filterType: "songs"));
           }
@@ -694,6 +769,7 @@ class RecommenderService {
           sourceLists: sources,
           excludeIds: {...hardExcluded, ...seedIds},
           recentCooldownIds: recentCooldownIds,
+          previousPicks: previousPicks,
           historyIds: historyIds,
           currentArtist: currentArtist,
           seedTitle: seedTitle,
@@ -707,7 +783,9 @@ class RecommenderService {
     final downloads = await db.getAllDownloads();
     final favorites = await db.getFavorites();
     return rank([
-      downloads.map((d) => Map<String, String>.from(d['trackData'] as Map)).toList(),
+      downloads
+          .map((d) => Map<String, String>.from(d['trackData'] as Map))
+          .toList(),
       favorites,
     ]);
   }
@@ -717,6 +795,7 @@ class RecommenderService {
     required List<List<Map<String, String>>> sourceLists,
     Set<String> excludeIds = const {},
     Set<String> recentCooldownIds = const {},
+    Set<String> previousPicks = const {},
     Set<String> historyIds = const {},
     String? currentArtist,
     String? seedTitle,
@@ -766,6 +845,7 @@ class RecommenderService {
 
     if (candidateById.isEmpty) return [];
 
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
     final Map<String, double> finalScores = {};
     candidateById.forEach((videoId, track) {
       double score = baseScores[videoId] ?? 0.0;
@@ -824,22 +904,28 @@ class RecommenderService {
         score -= 26.0;
       }
       if (!seedIsDerivative && isDerivativeVariant(track['title'])) {
-        score -= 18.0; // Prefer official studio versions over slowed/live/cover spam
+        score -=
+            18.0; // Prefer official studio versions over slowed/live/cover spam
       }
 
       // Per-track implicit telemetry adjustment
       final stats = _trackStatsCache[videoId];
       if (stats != null) {
         final completes = (stats['completeCount'] as int?) ?? 0;
-        final skips = (stats['earlySkipCount'] as int?) ?? 0;
         score += math.min(14.0, completes * 3.5);
-        score -= skips * 45.0;
+        score -= skipPenalty(stats, nowMs);
       }
 
       if (forHome && recentCooldownIds.contains(videoId)) {
         score -= 42.0;
       }
 
+      if (forHome &&
+          previousPicks.isNotEmpty &&
+          previousPicks
+              .contains(normalizeTrackKey(track['title'], track['artist']))) {
+        score -= 28; // Let a new single-source pick compete on manual refresh.
+      }
       finalScores[videoId] = score;
     });
 
@@ -849,7 +935,8 @@ class RecommenderService {
 
     // Deduplicate identical songs uploaded under different videoIds
     final Set<String> seenTrackKeys = {
-      if ((seedTitle ?? '').isNotEmpty) normalizeTrackKey(seedTitle, currentArtist),
+      if ((seedTitle ?? '').isNotEmpty)
+        normalizeTrackKey(seedTitle, currentArtist),
     };
     final List<Map<String, String>> deduped = [];
     for (final track in sorted) {
@@ -939,9 +1026,8 @@ class RecommenderService {
       if (_suppressedIds.contains(id)) return;
       final completes = (row['completeCount'] as int?) ?? 0;
       final plays = (row['playCount'] as int?) ?? 0;
-      final skips = (row['earlySkipCount'] as int?) ?? 0;
       if (completes == 0 && plays < 2) return;
-      if (skips > completes + 1) return;
+      if (_unsuitableAnchor(id)) return;
       try {
         final track =
             Map<String, String>.from(jsonDecode(row['trackData'] as String));
@@ -955,7 +1041,7 @@ class RecommenderService {
             (completes * 4.0) +
             plays +
             cooldownBoost -
-            (skips * 5.0);
+            skipPenalty(row, nowMs) / 3;
       } catch (_) {}
     });
 
@@ -965,7 +1051,7 @@ class RecommenderService {
         if (id != null &&
             id.isNotEmpty &&
             !_suppressedIds.contains(id) &&
-            !_frequentlySkipped(id) &&
+            !_unsuitableAnchor(id) &&
             !isArtistMuted(track['artist'] ?? '')) {
           pool[id] = track;
           scores[id] = 1.0;
@@ -1039,8 +1125,7 @@ class RecommenderService {
     }
 
     statsMap.forEach((id, row) {
-      if (_suppressedIds.contains(id) ||
-          (excludeIds?.contains(id) ?? false)) {
+      if (_suppressedIds.contains(id) || (excludeIds?.contains(id) ?? false)) {
         return;
       }
       final completes = (row['completeCount'] as int?) ?? 0;
@@ -1085,10 +1170,7 @@ class RecommenderService {
     for (final t in [...history.take(8), ...favorites.take(5)]) {
       final id = t['videoId'] ?? '';
       if (id.isEmpty || _suppressedIds.contains(id)) continue;
-      final st = _trackStatsCache[id];
-      final skips = (st?['earlySkipCount'] as int?) ?? 0;
-      final completes = (st?['completeCount'] as int?) ?? 0;
-      if (skips > completes) continue;
+      if (_unsuitableAnchor(id)) continue;
       if (isArtistMuted(t['artist'] ?? '')) continue;
       anchor = t;
       break;
@@ -1149,7 +1231,8 @@ class RecommenderService {
     final mixCount = math.min(maxMixes, clusterSource.length);
     final rawMixes = await Future.wait(
       List.generate(mixCount, (i) async {
-        final cluster = clusterSource[i].where((a) => !isArtistMuted(a)).toList();
+        final cluster =
+            clusterSource[i].where((a) => !isArtistMuted(a)).toList();
         if (cluster.isEmpty) return null;
         final clusterLower = cluster.map((a) => a.toLowerCase()).toSet();
 
@@ -1166,7 +1249,7 @@ class RecommenderService {
               splitArtists(t['artist']).firstOrNull?.toLowerCase() ?? '';
           if (id.isNotEmpty &&
               !_suppressedIds.contains(id) &&
-              !_frequentlySkipped(id) &&
+              !_unsuitableAnchor(id) &&
               !isArtistMuted(t['artist'] ?? '') &&
               seenSeedArtists.add(primary)) {
             seedIds.add(id);
@@ -1179,6 +1262,7 @@ class RecommenderService {
           recs = await getRecommendations(
             seedIds,
             currentArtist: cluster.first,
+            anchorArtist: cluster.first,
             excludeIds: excludeIds,
             limit: 18,
             includeRelatedGraph: false,
@@ -1197,31 +1281,20 @@ class RecommenderService {
             );
           }
         }
-        return (cluster: cluster, recs: recs);
+        return recs;
       }),
     );
 
     final shelves = <Map<String, dynamic>>[];
-    final Set<String> usedAcrossMixes = {...?excludeIds};
-
-    for (final entry in rawMixes) {
-      if (entry == null) continue;
-      final deduped = entry.recs
-          .where((t) => !usedAcrossMixes.contains(t['videoId'] ?? ''))
-          .take(12)
-          .toList();
-      if (deduped.length < 4) continue;
-      for (final t in deduped) {
-        final id = t['videoId'] ?? '';
-        if (id.isNotEmpty) usedAcrossMixes.add(id);
-      }
-
-      final subtitleArtists = entry.cluster.take(3).join(', ');
+    // Keep the extra candidates until Home knows which tracks were used
+    // by Listen again and Quick picks.
+    for (final tracks in rawMixes) {
+      if (tracks == null || tracks.length < 4) continue;
       shelves.add({
         'title': 'My Mix ${shelves.length + 1}',
-        'subtitle': subtitleArtists,
+        'subtitle': featuredArtists(tracks),
         'type': 'mix',
-        'tracks': deduped,
+        'tracks': tracks,
       });
     }
 

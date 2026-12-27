@@ -24,6 +24,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   ConcatenatingAudioSource _playlist = ConcatenatingAudioSource(children: []);
   int _preloadTicket = 0;
   int _requestedQueueLength = 0;
+  AudioPlayQueue? _loadingQueue;
   String? _primingId;
   Future<List<Map<String, String>>>? _pendingRadio;
   List<Map<String, String>>? _radioBase;
@@ -141,6 +142,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
 
     on<AudioStop>((event, emit) {
       _queueGeneration++;
+      PythonService.discardQueuedPreloads();
       _sourceReady = false;
       _flushSessionTelemetry();
       emit(state.copyWith(isFetchingStream: false));
@@ -150,6 +152,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       return player.stop();
     });
     on<AudioClear>((event, emit) {
+      PythonService.discardQueuedPreloads();
       _shouldBePlaying = false;
       _audioSessionActive = false;
       _queueGeneration++;
@@ -281,6 +284,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   @override
   Future<void> close() {
     _queueGeneration++;
+    PythonService.discardQueuedPreloads();
     _flushSessionTelemetry();
     _currentIndexSub?.cancel();
     _playerStateSub?.cancel();
@@ -479,7 +483,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     final id = track['videoId'] ?? '';
     final type = track['type'] ?? 'song';
     if (isClosed || id.isEmpty || (type != 'song' && type != 'video') ||
-        _primingId == id || PythonService.getCachedStreamUrlSync(id) != null) {
+        PythonService.getCachedStreamUrlSync(id) != null) {
       return;
     }
     if (speculative && (_primingId != null || state.isFetchingStream)) return;
@@ -533,6 +537,25 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   ) async {
     final offset = event.startIndex;
     if (offset < 0 || offset >= event.tracks.length) return;
+    // A second tap during native buffering used to tear down the very
+    // source we were waiting for. A different queue or seek still wins.
+    if (state.isFetchingStream && !event.isRecovery && _loadingQueue == event) {
+      _shouldBePlaying = true;
+      return;
+    }
+    _loadingQueue = event;
+    try {
+      await _startQueue(event, emit);
+    } finally {
+      if (identical(_loadingQueue, event)) _loadingQueue = null;
+    }
+  }
+
+  Future<void> _startQueue(
+    AudioPlayQueue event,
+    Emitter<AudioState> emit,
+  ) async {
+    final offset = event.startIndex;
     final gen = ++_queueGeneration;
     bool current() => !isClosed && !emit.isDone && gen == _queueGeneration;
     final reuse = _canReuseQueue(event);
@@ -540,6 +563,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     if (!reuse) _requestedQueueLength = queue.length;
     final track = queue[offset];
     final videoId = track['videoId'] ?? '';
+    if (!reuse) PythonService.discardQueuedPreloads(keep: videoId);
     final resumeMs = state.currentTrack?['videoId'] == videoId
         ? state.resumePositionMs ?? 0 : 0;
     final startPosition = event.initialPosition ?? Duration(milliseconds: resumeMs);
