@@ -744,7 +744,7 @@ class CatalogSource:
                 return {"title": "Failed to Parse Spotify", "tracks": []}
             
             title = track_list[0].get("playlist_title") or "Spotify Import"
-            
+
             # Limit to 100 tracks to avoid crazy ytmusic rate limiting / waiting forever
             track_list = track_list[:100]
             

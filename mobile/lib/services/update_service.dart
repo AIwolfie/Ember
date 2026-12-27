@@ -161,7 +161,7 @@ class UpdateService {
         onComplete("Failed to locate storage", false);
         return;
       }
-      
+
       final savePath = "${dir.path}/Ember_Update.apk";
       final dio = Dio(
         BaseOptions(
@@ -169,7 +169,7 @@ class UpdateService {
           receiveTimeout: const Duration(seconds: 180),
         ),
       );
-      
+
       await dio.download(
         url,
         savePath,
@@ -179,7 +179,7 @@ class UpdateService {
           }
         },
       );
-      
+
       onComplete("Download complete", true);
       await OpenFile.open(savePath);
     } catch (e) {
@@ -188,4 +188,3 @@ class UpdateService {
     }
   }
 }
-
