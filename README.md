@@ -292,7 +292,7 @@ Whenever you push to the `main` branch, the pipeline will perfectly choose the d
 >- **Result:** The CI pipeline will build a brand new Base Release containing the Shorebird SDK, push it as a new GitHub Release tag, and users will see an "Update Available 🚀" prompt inside their app asking them to download the new APK!
 
 ### Contributing & Pull Requests
-When you push to any branch *other* than `main` (like a PR), the secondary `branch_build.yml` Action runs. It securely compiles a standard preview APK and commits it to the root folder as `Android_APK/Preview_Build.apk`, allowing PR reviewers to easily download and test your code without compiling!
+For a preview, open **Actions → Android preview** and select the run for your commit. Download the ARM64 APK from **Artifacts** within 14 days. The workflow runs on branch pushes and pull requests from forks. It has read-only repository access. Only the release pipeline on `main` publishes releases.
 
 <br/>
 
