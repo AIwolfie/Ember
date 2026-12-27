@@ -8,6 +8,7 @@ void showSleepTimerSheet(BuildContext context, AudioBloc audioBloc) {
   showModalBottomSheet(
     context: context,
     backgroundColor: Colors.transparent,
+    isScrollControlled: true,
     builder: (ctx) => _SleepTimerSheet(audioBloc: audioBloc),
   );
 }
@@ -36,9 +37,10 @@ class _SleepTimerSheet extends StatelessWidget {
           child: ValueListenableBuilder<bool>(
             valueListenable: sleepService.isActiveNotifier,
             builder: (context, isActive, _) {
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
+              return SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
                   // Handle
                   Container(
                     width: 40,
@@ -163,6 +165,7 @@ class _SleepTimerSheet extends StatelessWidget {
                     ),
                   ],
                 ],
+                ),
               );
             },
           ),

@@ -1,6 +1,7 @@
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:ember_flutter/services/database_service.dart';
+import 'package:ember_flutter/services/recommender_service.dart';
 import 'package:ember_flutter/blocs/storage/storage_event.dart';
 import 'package:ember_flutter/blocs/storage/storage_state.dart';
 
@@ -33,10 +34,12 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     StorageLoadAll event,
     Emitter<StorageState> emit,
   ) async {
-    final sh = await _db.getSearchHistory();
-    final ph = await _db.getPlayHistory();
-    final fav = await _db.getFavorites();
-    final pl = await _db.getAllPlaylists();
+    final (sh, ph, fav, pl) = await (
+      _db.getSearchHistory(),
+      _db.getPlayHistory(),
+      _db.getFavorites(),
+      _db.getAllPlaylists(),
+    ).wait;
 
     emit(
       state.copyWith(
@@ -91,6 +94,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     Emitter<StorageState> emit,
   ) async {
     await _db.clearPlayHistory();
+    RecommenderService.instance.bumpTasteVersion();
     emit(state.copyWith(playHistory: []));
   }
 
@@ -98,8 +102,10 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     StorageToggleFavorite event,
     Emitter<StorageState> emit,
   ) async {
+    final wasFav = state.isFavorite(event.track['videoId'] ?? '');
     await _db.toggleFavorite(event.track);
     final fav = await _db.getFavorites();
+    await RecommenderService.instance.onTrackFavorited(event.track, !wasFav);
     emit(state.copyWith(favorites: fav));
   }
 
@@ -122,6 +128,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     for (final track in event.tracks) {
       await _db.addToPlaylist(event.name, track);
     }
+    RecommenderService.instance.bumpTasteVersion();
     final pl = await _db.getAllPlaylists();
     emit(state.copyWith(playlists: pl));
   }
@@ -132,6 +139,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
   ) async {
     await _db.addToPlaylist(event.name, event.track);
     final pl = await _db.getAllPlaylists();
+    RecommenderService.instance.bumpTasteVersion();
     emit(state.copyWith(playlists: pl));
   }
 
@@ -140,6 +148,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     Emitter<StorageState> emit,
   ) async {
     await _db.removeFromPlaylist(event.name, event.videoId);
+    RecommenderService.instance.bumpTasteVersion();
     final pl = await _db.getAllPlaylists();
     emit(state.copyWith(playlists: pl));
   }
@@ -149,6 +158,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     Emitter<StorageState> emit,
   ) async {
     await _db.deletePlaylist(event.name);
+    RecommenderService.instance.bumpTasteVersion();
     final pl = await _db.getAllPlaylists();
     emit(state.copyWith(playlists: pl));
   }
@@ -164,13 +174,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     final item = newList.removeAt(event.oldIndex);
     newList.insert(event.newIndex, item);
 
-    // SQLite playlist tracks are ordered by insertion time currently.
-    // To reorder, we delete and re-insert the tracks.
-    await _db.deletePlaylist(event.name);
-    await _db.createPlaylist(event.name);
-    for (final track in newList) {
-      await _db.addToPlaylist(event.name, track);
-    }
+    await _db.reorderPlaylistTracks(event.name, newList);
 
     final pl = await _db.getAllPlaylists();
     emit(state.copyWith(playlists: pl));

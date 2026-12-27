@@ -3,9 +3,11 @@ import 'dart:ui';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
 import 'package:ember_flutter/blocs/audio/audio_event.dart';
-import 'package:ember_flutter/screens/player/full_player_screen.dart';
+import 'package:ember_flutter/blocs/audio/audio_state.dart';
 import 'package:ember_flutter/widgets/mini_player.dart';
+import 'package:ember_flutter/widgets/shared_ui.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../../blocs/storage/storage_bloc.dart';
@@ -15,7 +17,6 @@ import '../../services/python_service.dart';
 import '../../theme.dart';
 import '../../utils/result.dart';
 import '../../widgets/ember_app_bar.dart';
-import '../download/bloc/download_bloc.dart';
 
 class PlaylistScreen extends StatefulWidget {
   final String playlistName;
@@ -58,11 +59,11 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
 
   void _playAll(BuildContext context, List<Map<String, String>> tracks, {bool shuffle = false}) {
     if (tracks.isEmpty) return;
+    HapticFeedback.selectionClick();
 
     final queue = shuffle ? (tracks.toList()..shuffle()) : tracks;
 
     context.read<AudioBloc>().add(AudioPlayQueue(queue, startIndex: 0));
-    context.read<StorageBloc>().add(StorageAddPlayHistory(queue.first));
   }
 
   @override
@@ -100,22 +101,34 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                           fit: StackFit.expand,
                           children: [
                             if (firstArt.isNotEmpty)
-                              CachedNetworkImage(imageUrl: firstArt, fit: BoxFit.cover, errorWidget: (c, e, s) => const SizedBox()),
-                            if (firstArt.isEmpty) Container(color: YTColors.surfaceLight),
-                            // Cinematic Blur Overlay
-                            BackdropFilter(
-                              filter: ImageFilter.blur(sigmaX: 70, sigmaY: 70),
-                              child: Container(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    colors: [Colors.black12, YTColors.background],
-                                    stops: const [0.1, 1.0],
-                                  ),
+                              RepaintBoundary(
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    CachedNetworkImage(
+                                      imageUrl: firstArt,
+                                      memCacheWidth: 120,
+                                      fit: BoxFit.cover,
+                                      errorWidget: (c, e, s) => const SizedBox(),
+                                    ),
+                                    BackdropFilter(
+                                      filter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+                                      child: Container(
+                                        decoration: BoxDecoration(
+                                          gradient: LinearGradient(
+                                            begin: Alignment.topCenter,
+                                            end: Alignment.bottomCenter,
+                                            colors: [Colors.black26, YTColors.background],
+                                            stops: const [0.1, 1.0],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                              ),
-                            ),
+                              )
+                            else
+                              Container(color: YTColors.surfaceLight),
                             // Premium Centered Artwork
                             if (firstArt.isNotEmpty)
                               Align(
@@ -221,179 +234,159 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                         },
                         itemBuilder: (context, index) {
                           final track = tracks[index];
-                          final isAddedFav = storageState.isFavorite(track['videoId']!);
+                          final videoId = track['videoId'] ?? '';
+                          final isAddedFav = storageState.isFavorite(videoId);
                           return ReorderableDelayedDragStartListener(
-                            key: ValueKey('${track['videoId']}_$index'),
+                            key: ValueKey('${videoId}_$index'),
                             index: index,
-                            child: ListTile(
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                              leading: ClipRRect(
-                                borderRadius: BorderRadius.circular(4),
-                                child: CachedNetworkImage(
-                                  imageUrl: track['artworkUrl'] ?? '',
-                                  width: 48,
-                                  height: 48,
-                                  fit: BoxFit.cover,
-                                  placeholder: (c, u) => Container(width: 48, height: 48, color: YTColors.surfaceLight),
-                                  errorWidget: (c, e, s) => Container(
-                                    width: 48,
-                                    height: 48,
-                                    color: YTColors.surface,
-                                    child: const Icon(Icons.music_note, color: YTColors.secondary),
-                                  ),
-                                ),
-                              ),
-                              title: Text(
-                                track['title'] ?? 'Unknown',
-                                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w500),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              subtitle: Text(
-                                '${track['artist']} • ${track['duration']}',
-                                style: const TextStyle(color: YTColors.secondary),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              trailing: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (isAddedFav) Icon(Icons.favorite, color: YTColors.primary, size: 20),
-                                  IconButton(
-                                    icon: const Icon(Icons.more_vert, color: YTColors.secondary),
-                                    onPressed: () {
-                                      showModalBottomSheet(
-                                        context: context,
-                                        backgroundColor: YTColors.surface,
-                                        shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-                                        builder: (ctx) => Wrap(
-                                          children: [
-                                            ListTile(
-                                              leading: const Icon(Icons.playlist_play_rounded, color: Colors.white),
-                                              title: const Text(
-                                                'Play Next',
-                                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500),
-                                              ),
-                                              onTap: () {
-                                                context.read<AudioBloc>().add(AudioPlayNext(track));
-                                                Navigator.pop(ctx);
-                                                ScaffoldMessenger.of(
-                                                  context,
-                                                ).showSnackBar(
-                                                    const SnackBar(content: Text('Playing next in queue'), duration: Duration(seconds: 2)));
-                                              },
-                                            ),
-                                            ListTile(
-                                              leading: const Icon(Icons.queue_music_rounded, color: Colors.white),
-                                              title: const Text(
-                                                'Add to Queue',
-                                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500),
-                                              ),
-                                              onTap: () {
-                                                context.read<AudioBloc>().add(AudioAddToQueue(track));
-                                                Navigator.pop(ctx);
-                                                ScaffoldMessenger.of(context)
-                                                    .showSnackBar(const SnackBar(content: Text('Added to queue'), duration: Duration(seconds: 2)));
-                                              },
-                                            ),
-                                            if (!isAddedFav)
-                                              ListTile(
-                                                leading: const Icon(Icons.favorite_border, color: Colors.white),
-                                                title: const Text('Add to Favorites', style: TextStyle(color: Colors.white)),
-                                                onTap: () {
-                                                  Navigator.pop(ctx);
-                                                  context.read<StorageBloc>().add(StorageToggleFavorite(track));
-                                                },
-                                              )
-                                            else
-                                              ListTile(
-                                                leading: const Icon(Icons.favorite, color: Colors.redAccent),
-                                                title: const Text('Remove from Favorites', style: TextStyle(color: Colors.white)),
-                                                onTap: () {
-                                                  Navigator.pop(ctx);
-                                                  context.read<StorageBloc>().add(StorageToggleFavorite(track));
-                                                },
-                                              ),
-                                            if (!isFavs && !isRemote)
-                                              ListTile(
-                                                leading: const Icon(Icons.delete_outline, color: Colors.redAccent),
-                                                title: const Text('Remove from playlist', style: TextStyle(color: Colors.white)),
-                                                onTap: () {
-                                                  Navigator.pop(ctx);
-                                                  context.read<StorageBloc>().add(
-                                                        StorageRemoveFromPlaylist(name: widget.playlistName, videoId: track['videoId']!),
-                                                      );
-                                                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Removed track')));
-                                                },
-                                              ),
-                                            BlocBuilder<DownloadBloc, DownloadState>(
-                                              builder: (context, downloadState) {
-                                                final videoId = track['videoId'] ?? '';
-                                                final isDownloaded = downloadState.isDownloaded(videoId);
-                                                final isDownloading = downloadState.isDownloading(videoId);
+                            enabled: !isRemote && !isFavs,
+                            child: BlocBuilder<AudioBloc, AudioState>(
+                              buildWhen: (prev, curr) {
+                                final prevActive = prev.currentTrack?['videoId'] == videoId;
+                                final currActive = curr.currentTrack?['videoId'] == videoId;
+                                if (!prevActive && !currActive) return false;
+                                return prevActive != currActive ||
+                                    prev.playerState?.playing != curr.playerState?.playing ||
+                                    prev.isFetchingStream != curr.isFetchingStream;
+                              },
+                              builder: (context, audioState) {
+                                final isCurrent = videoId.isNotEmpty &&
+                                    audioState.currentTrack?['videoId'] == videoId;
+                                final isPlaying =
+                                    audioState.playerState?.playing ?? false;
+                                final isBusy = audioState.isFetchingStream;
 
-                                                if (isDownloading) {
-                                                  return ListTile(
-                                                    leading: SizedBox(
-                                                      width: 24,
-                                                      height: 24,
-                                                      child: CircularProgressIndicator(strokeWidth: 2, color: YTColors.primary),
-                                                    ),
-                                                    title: Text(
-                                                      'Downloading...',
-                                                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500),
-                                                    ),
-                                                  );
-                                                }
-
-                                                return ListTile(
-                                                  leading: Icon(
-                                                    isDownloaded ? Icons.delete_outline_rounded : Icons.download_rounded,
-                                                    color: isDownloaded ? Colors.redAccent : Colors.white,
-                                                  ),
-                                                  title: Text(
-                                                    isDownloaded ? 'Remove Download' : 'Download for Offline',
-                                                    style: TextStyle(
-                                                      color: isDownloaded ? Colors.redAccent : Colors.white,
-                                                      fontWeight: FontWeight.w500,
-                                                    ),
-                                                  ),
-                                                  onTap: () {
-                                                    Navigator.pop(ctx);
-                                                    if (isDownloaded) {
-                                                      context.read<DownloadBloc>().add(DownloadRemoveEvent(videoId));
-                                                      ScaffoldMessenger.of(context)
-                                                          .showSnackBar(const SnackBar(content: Text('Removed offline download')));
-                                                    } else {
-                                                      context.read<DownloadBloc>().add(DownloadStartEvent(track));
-                                                      ScaffoldMessenger.of(context)
-                                                          .showSnackBar(const SnackBar(content: Text('Downloading for offline...')));
-                                                    }
-                                                  },
-                                                );
-                                              },
-                                            ),
-                                          ],
+                                return ListTile(
+                                  contentPadding: const EdgeInsets.symmetric(
+                                      horizontal: 16, vertical: 4),
+                                  leading: Stack(
+                                    alignment: Alignment.center,
+                                    children: [
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(4),
+                                        child: CachedNetworkImage(
+                                          imageUrl: track['artworkUrl'] ?? '',
+                                          width: 48,
+                                          height: 48,
+                                          memCacheWidth: 160,
+                                          fit: BoxFit.cover,
+                                          placeholder: (c, u) => Container(
+                                              width: 48,
+                                              height: 48,
+                                              color: YTColors.surfaceLight),
+                                          errorWidget: (c, e, s) => Container(
+                                            width: 48,
+                                            height: 48,
+                                            color: YTColors.surface,
+                                            child: const Icon(Icons.music_note,
+                                                color: YTColors.secondary),
+                                          ),
                                         ),
-                                      );
-                                    },
+                                      ),
+                                      if (isCurrent)
+                                        Container(
+                                          width: 48,
+                                          height: 48,
+                                          decoration: BoxDecoration(
+                                            color: Colors.black54,
+                                            borderRadius:
+                                                BorderRadius.circular(4),
+                                          ),
+                                          child: Center(
+                                            child: isBusy
+                                                ? SizedBox(
+                                                    width: 18,
+                                                    height: 18,
+                                                    child:
+                                                        CircularProgressIndicator(
+                                                      strokeWidth: 2,
+                                                      color: YTColors.primary,
+                                                    ),
+                                                  )
+                                                : Icon(
+                                                    isPlaying
+                                                        ? Icons.equalizer
+                                                        : Icons.pause_rounded,
+                                                    color: YTColors.primary,
+                                                    size: 22,
+                                                  ),
+                                          ),
+                                        ),
+                                    ],
                                   ),
-                                  if (!isRemote && !isFavs)
-                                    ReorderableDragStartListener(
-                                      index: index,
-                                      child: const Icon(Icons.drag_handle, color: YTColors.disabled),
+                                  title: Text(
+                                    track['title'] ?? 'Unknown',
+                                    style: TextStyle(
+                                      color: isCurrent
+                                          ? YTColors.primary
+                                          : Colors.white,
+                                      fontWeight: isCurrent
+                                          ? FontWeight.bold
+                                          : FontWeight.w500,
                                     ),
-                                ],
-                              ),
-                              onTap: () {
-                                context.read<AudioBloc>().add(AudioPlayQueue(tracks, startIndex: index));
-                                context.read<StorageBloc>().add(StorageAddPlayHistory(track));
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: Text(
+                                    '${track['artist']} • ${track['duration']}',
+                                    style: const TextStyle(
+                                        color: YTColors.secondary),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  trailing: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (isAddedFav)
+                                        Icon(Icons.favorite,
+                                            color: YTColors.primary, size: 20),
+                                      IconButton(
+                                        icon: const Icon(Icons.more_vert,
+                                            color: YTColors.secondary),
+                                        onPressed: () =>
+                                            SharedUI.showTrackOptions(
+                                          context,
+                                          track,
+                                          removeFromPlaylistName:
+                                              (!isFavs && !isRemote)
+                                                  ? widget.playlistName
+                                                  : null,
+                                        ),
+                                      ),
+                                      if (!isRemote && !isFavs)
+                                        ReorderableDragStartListener(
+                                          index: index,
+                                          child: const Icon(Icons.drag_handle,
+                                              color: YTColors.disabled),
+                                        ),
+                                    ],
+                                  ),
+                                  onLongPress: () => SharedUI.showTrackOptions(
+                                    context,
+                                    track,
+                                    removeFromPlaylistName:
+                                        (!isFavs && !isRemote)
+                                            ? widget.playlistName
+                                            : null,
+                                  ),
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    context
+                                        .read<AudioBloc>()
+                                        .add(AudioPlayQueue(tracks,
+                                            startIndex: index));
+                                  },
+                                );
                               },
                             ),
                           );
                         },
                       ),
-                    const SliverToBoxAdapter(child: SizedBox(height: 80)),
+                    SliverToBoxAdapter(
+                      child: SizedBox(
+                        height: 110 + MediaQuery.of(context).padding.bottom,
+                      ),
+                    ),
                   ],
                 ),
                 const Positioned(left: 0, right: 0, bottom: 0, child: SafeArea(top: false, child: MiniPlayer())),

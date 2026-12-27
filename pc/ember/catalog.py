@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import concurrent.futures
 import html
 import logging
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
+import requests
+from requests.adapters import HTTPAdapter
 from ytmusicapi import YTMusic
 
 try:
@@ -15,6 +19,38 @@ except ImportError:
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+_MOOD_CATS_LOCK = threading.Lock()
+_MOOD_CATS_CACHE: Optional[tuple[float, Dict[str, Any]]] = None
+_MOOD_CATS_TTL_S = 6 * 3600
+
+_LRCLIB_SESSION: Optional[requests.Session] = None
+_LRCLIB_LOCK = threading.Lock()
+
+
+class _TimeoutSession(requests.Session):
+    """requests.Session that enforces a default socket timeout on every call."""
+
+    def __init__(self, timeout: float = 10.0) -> None:
+        super().__init__()
+        self._default_timeout = timeout
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        self.mount("https://", adapter)
+        self.mount("http://", adapter)
+
+    def request(self, method: Any, url: Any, *args: Any, **kwargs: Any) -> requests.Response:
+        kwargs.setdefault("timeout", self._default_timeout)
+        return super().request(method, url, *args, **kwargs)
+
+
+def _get_lrclib_session() -> requests.Session:
+    global _LRCLIB_SESSION
+    with _LRCLIB_LOCK:
+        if _LRCLIB_SESSION is None:
+            sess = _TimeoutSession(timeout=5.0)
+            sess.headers.update({"User-Agent": "EmberMusic/1.0"})
+            _LRCLIB_SESSION = sess
+        return _LRCLIB_SESSION
 
 _VALID_FILTERS = {
     "albums", "artists", "playlists", "community_playlists",
@@ -105,18 +141,25 @@ def _artwork_url(item: Dict[str, Any]) -> str:
 class CatalogSource:
     """Wraps the guest (no-login) YouTube Music client with resilient retries."""
 
-    def __init__(self) -> None:
-        self.api = YTMusic()
+    def __init__(self, *, interactive: bool = False) -> None:
+        self._interactive = interactive
+        self._session = _TimeoutSession(timeout=3.5 if interactive else 10.0)
+        self.api = YTMusic(requests_session=self._session)
         log.info("catalogue client ready")
+
+    def warmup(self) -> None:
+        # YTMusic sets these lazily. Prime the session on its actual worker
+        # so the first keystroke need not wait for the guest header request.
+        _ = self.api.base_headers
 
     # ------------------------------------------------------------------ reads
     def search(self, query: str, filter_type: Optional[str] = None, limit: int = 20) -> List[Song]:
-        """Free-text song search with exponential backoff.
+        """Free-text song search with fast retry.
 
         Raises on persistent transport failure so the UI can notify the user.
         """
         query = (query or "").strip()
-        if not query:
+        if not query or limit <= 0:
             return []
 
         f = filter_type.strip().lower() if isinstance(filter_type, str) else ""
@@ -128,12 +171,14 @@ class CatalogSource:
 
         raw_results = _with_retry(
             _do_search,
-            max_attempts=3,
-            base_delay=0.5,
+            # A retry on an obsolete prefix can block the final query.
+            max_attempts=1 if getattr(self, "_interactive", False) else 2,
+            base_delay=0.25,
             operation_name=f"search({query!r})",
         )
 
         found: List[Song] = []
+        seen = set()
         for item in raw_results:
             # Browse IDs open catalog pages and cannot be played as video IDs.
             if filter_type in ("songs", "videos") and (
@@ -141,7 +186,8 @@ class CatalogSource:
             ):
                 continue
             song = self._build(item, duration_key="duration")
-            if song is not None:
+            if song and song.video_id and song.video_id not in seen:
+                seen.add(song.video_id)
                 found.append(song)
                 if len(found) >= limit:
                     break
@@ -155,13 +201,13 @@ class CatalogSource:
         seen = {seed_id}
 
         def _do_watch() -> Dict[str, Any]:
-            return self.api.get_watch_playlist(videoId=seed_id, limit=limit)
+            return self.api.get_watch_playlist(videoId=seed_id, limit=limit, radio=True)
 
         try:
             watch = _with_retry(
                 _do_watch,
                 max_attempts=2,
-                base_delay=0.6,
+                base_delay=0.25,
                 operation_name=f"radio({seed_id})",
             )
         except Exception as exc:  # noqa: BLE001 - network surface
@@ -180,55 +226,366 @@ class CatalogSource:
         log.debug("radio for %s -> %d track(s)", seed_id, len(related))
         return related
 
-    def lyrics(self, video_id: str, title: str = "", artist: str = "") -> Optional[str]:
-        """Fetch lyrics text, preferring LRCLIB timed .lrc, fallback to YouTube Music for plain text."""
-        video_id = (video_id or "").strip()
-        title = (title or "").strip()
-        artist = (artist or "").strip()
-        
-        # 1. Try LRCLIB for pristine timestamped lyrics
-        if title and artist:
+    def song_related(self, seed_id: str, limit: int = 24) -> List[Song]:
+        """Fetch deeper 'You might also like' tracks via YTMusic get_song_related."""
+        seed_id = (seed_id or "").strip()
+        if not seed_id:
+            return []
+        try:
+            watch = _with_retry(
+                lambda: self.api.get_watch_playlist(videoId=seed_id, limit=10),
+                max_attempts=2,
+                base_delay=0.25,
+                operation_name=f"watch_related({seed_id})",
+            )
+            related_id = watch.get("related")
+            if not related_id:
+                return self.similar(seed_id, limit=limit)
+            shelves = _with_retry(
+                lambda: self.api.get_song_related(related_id),
+                max_attempts=2,
+                base_delay=0.25,
+                operation_name=f"song_related({related_id})",
+            )
+        except Exception as exc:
+            log.warning("song_related failed for %s: %s", seed_id, exc)
+            return []
+
+        songs: List[Song] = []
+        seen = {seed_id}
+        per_shelf_lists: List[List[Song]] = []
+        for shelf in shelves or []:
+            if not isinstance(shelf, dict):
+                continue
+            shelf_songs: List[Song] = []
+            for item in shelf.get("contents") or []:
+                if not isinstance(item, dict) or not item.get("videoId"):
+                    continue
+                song = self._build(item)
+                if song and song.video_id and song.video_id not in seen:
+                    seen.add(song.video_id)
+                    shelf_songs.append(song)
+                    if len(shelf_songs) >= limit:
+                        break
+            if shelf_songs:
+                per_shelf_lists.append(shelf_songs)
+
+        # Interleave across related shelves for balanced discovery
+        idx = 0
+        while len(songs) < limit and any(idx < len(lst) for lst in per_shelf_lists):
+            for lst in per_shelf_lists:
+                if idx < len(lst):
+                    songs.append(lst[idx])
+                    if len(songs) >= limit:
+                        break
+            idx += 1
+
+        if len(songs) < limit // 2:
+            for extra in self.similar(seed_id, limit=limit):
+                if extra.video_id and extra.video_id not in seen:
+                    seen.add(extra.video_id)
+                    songs.append(extra)
+                    if len(songs) >= limit:
+                        break
+        return songs
+
+    def mood_tracks(self, mood: str, limit: int = 24) -> List[Song]:
+        """Fetch tracks from YouTube Music curated mood playlists matching `mood`."""
+        mood_clean = (mood or "").strip()
+        if not mood_clean:
+            return []
+        alias_map = {
+            "relax": "chill",
+            "chill": "chill",
+            "workout": "workout",
+            "energize": "energize",
+            "commute": "commute",
+            "focus": "focus",
+            "party": "party",
+            "feel good": "feel good",
+            "sleep": "sleep",
+            "romance": "romance",
+            "sad": "sad",
+        }
+        target = alias_map.get(mood_clean.lower(), mood_clean.lower())
+        try:
+            global _MOOD_CATS_CACHE
+            cats: Optional[Dict[str, Any]] = None
+            now_mono = time.monotonic()
+            with _MOOD_CATS_LOCK:
+                if _MOOD_CATS_CACHE is not None:
+                    ts, cached_cats = _MOOD_CATS_CACHE
+                    if now_mono - ts < _MOOD_CATS_TTL_S:
+                        cats = cached_cats
+            if cats is None:
+                cats = _with_retry(
+                    lambda: self.api.get_mood_categories(),
+                    max_attempts=2,
+                    base_delay=0.25,
+                    operation_name="mood_categories",
+                )
+                if isinstance(cats, dict) and cats:
+                    with _MOOD_CATS_LOCK:
+                        _MOOD_CATS_CACHE = (now_mono, cats)
+
+            matched_params = None
+            for entries in (cats or {}).values():
+                for entry in entries or []:
+                    title = str(entry.get("title") or "").strip().lower()
+                    if title == target or target in title:
+                        matched_params = entry.get("params")
+                        break
+                if matched_params:
+                    break
+
+            if matched_params:
+                playlists = _with_retry(
+                    lambda: self.api.get_mood_playlists(matched_params),
+                    max_attempts=2,
+                    base_delay=0.25,
+                    operation_name=f"mood_playlists({mood_clean})",
+                )
+                import random
+                valid_pls = [p for p in (playlists or []) if isinstance(p, dict) and p.get("playlistId")]
+                if valid_pls:
+                    pool = valid_pls[: min(5, len(valid_pls))]
+                    sample_count = min(2, len(pool))
+                    picked_pls = random.sample(pool, sample_count)
+
+                    def _fetch_mood_pl(picked: Dict[str, Any]) -> List[Song]:
+                        try:
+                            pl_data = _with_retry(
+                                lambda pid=picked["playlistId"]: self.api.get_playlist(pid, limit=limit),
+                                max_attempts=2,
+                                base_delay=0.25,
+                                operation_name=f"mood_playlist({picked['playlistId']})",
+                            )
+                            out: List[Song] = []
+                            for item in (pl_data or {}).get("tracks") or []:
+                                song = self._build(item)
+                                if song and song.video_id:
+                                    out.append(song)
+                            return out
+                        except Exception as inner_exc:
+                            log.warning("mood playlist %s fetch failed: %s", picked.get("playlistId"), inner_exc)
+                            return []
+
+                    per_pl_songs: List[List[Song]] = []
+                    if len(picked_pls) == 1:
+                        res = _fetch_mood_pl(picked_pls[0])
+                        if res:
+                            per_pl_songs.append(res)
+                    else:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=len(picked_pls)) as pool_exec:
+                            for pl_songs in pool_exec.map(_fetch_mood_pl, picked_pls):
+                                if pl_songs:
+                                    per_pl_songs.append(pl_songs)
+
+                    seen = set()
+                    songs: List[Song] = []
+                    idx = 0
+                    while len(songs) < limit and any(idx < len(lst) for lst in per_pl_songs):
+                        for lst in per_pl_songs:
+                            if idx < len(lst):
+                                candidate = lst[idx]
+                                if candidate.video_id not in seen:
+                                    seen.add(candidate.video_id)
+                                    songs.append(candidate)
+                                    if len(songs) >= limit:
+                                        break
+                        idx += 1
+                    if songs:
+                        return songs[:limit]
+        except Exception as exc:
+            log.warning("mood_tracks failed for %r: %s", mood_clean, exc)
+
+        return self.search(f"{mood_clean} hits", filter_type="songs", limit=limit)
+
+    def lyrics(
+        self,
+        video_id: str,
+        title: str = "",
+        artist: str = "",
+        duration: str = "",
+    ) -> Optional[str]:
+        """Fetch lyrics text, preferring synced timestamps from LRCLIB or YouTube Music."""
+        import json
+        import re
+        import urllib.parse
+        import urllib.request
+
+        try:
+            from ember.lyrics import clean_title
+        except ImportError:
             try:
-                import urllib.request, urllib.parse, json
-                url = f"https://lrclib.net/api/search?track_name={urllib.parse.quote(title)}&artist_name={urllib.parse.quote(artist)}"
-                req = urllib.request.Request(url, headers={'User-Agent': 'EmberMusic/1.0'})
-                with urllib.request.urlopen(req, timeout=5) as response:
-                    data = json.loads(response.read().decode())
-                    if isinstance(data, list) and len(data) > 0:
-                        for entry in data:
-                            if entry.get("syncedLyrics"):
-                                return str(entry["syncedLyrics"])
-                        # If no synced LRC exists, keep fallback
-                        for entry in data:
-                            if entry.get("plainLyrics"):
-                                return str(entry["plainLyrics"])
-            except Exception as exc:
-                log.warning("lrclib fetch failed for %s - %s: %s", title, artist, exc)
-                
-        # 2. Fallback to YouTube Music
-        if not video_id:
+                from lyrics import clean_title
+            except ImportError:
+                def clean_title(value: str) -> str:
+                    return value.strip()
+
+        video_id = (video_id or "").strip()
+        raw_title = (title or "").strip()
+        raw_artist = (artist or "").strip()
+        raw_duration = (duration or "").strip()
+
+        def _parse_duration_sec(val: str) -> Optional[int]:
+            if not val:
+                return None
+            if val.isdigit():
+                return int(val)
+            parts = val.split(":")
+            try:
+                nums = [int(p) for p in parts]
+            except ValueError:
+                return None
+            if len(nums) == 2:
+                return nums[0] * 60 + nums[1]
+            if len(nums) == 3:
+                return nums[0] * 3600 + nums[1] * 60 + nums[2]
             return None
+
+        def _normalize_artist(val: str) -> str:
+            cleaned = re.sub(r"\s*-\s*Topic$", "", val, flags=re.IGNORECASE).strip()
+            if cleaned.lower() in {"", "unknown", "unknown artist", "various artists"}:
+                return ""
+            return cleaned
+
+        def _format_lrc_time(ms: int) -> str:
+            ms = max(0, ms)
+            minutes = ms // 60000
+            seconds = (ms % 60000) // 1000
+            centis = (ms % 1000) // 10
+            return f"[{minutes:02d}:{seconds:02d}.{centis:02d}]"
+
+        def _fetch_json(url: str) -> object:
+            resp = _get_lrclib_session().get(url, timeout=5)
+            resp.raise_for_status()
+            return resp.json()
+
+        def _pick_lrclib(entries: list, target_sec: Optional[int]) -> tuple[Optional[str], Optional[str]]:
+            best_synced: Optional[str] = None
+            best_synced_diff = float("inf")
+            best_plain: Optional[str] = None
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                entry_dur = entry.get("duration")
+                diff = abs(float(entry_dur) - target_sec) if (target_sec and isinstance(entry_dur, (int, float))) else 0.0
+                synced = (entry.get("syncedLyrics") or "").strip()
+                plain = (entry.get("plainLyrics") or "").strip()
+                if synced:
+                    if target_sec and isinstance(entry_dur, (int, float)) and diff > 15:
+                        pass
+                    elif diff < best_synced_diff:
+                        best_synced = synced
+                        best_synced_diff = diff
+                if plain and best_plain is None:
+                    best_plain = plain
+            return best_synced, best_plain
+
+        duration_sec = _parse_duration_sec(raw_duration)
+        cleaned_title = clean_title(raw_title) if raw_title else ""
+        cleaned_artist = _normalize_artist(raw_artist)
+        primary_artist = re.split(r"\s*(?:,|&|\bfeat\.?|\bft\.?)\s*", cleaned_artist, maxsplit=1, flags=re.IGNORECASE)[0].strip() if cleaned_artist else ""
+
+        lrclib_plain_fallback: Optional[str] = None
+
+        # 1. Try LRCLIB exact /get when duration is known, then /search queries.
+        if cleaned_title and cleaned_artist:
+            if duration_sec:
+                try:
+                    get_url = (
+                        "https://lrclib.net/api/get"
+                        f"?track_name={urllib.parse.quote(cleaned_title)}"
+                        f"&artist_name={urllib.parse.quote(cleaned_artist)}"
+                        f"&duration={duration_sec}"
+                    )
+                    exact = _fetch_json(get_url)
+                    if isinstance(exact, dict):
+                        synced = (exact.get("syncedLyrics") or "").strip()
+                        if synced:
+                            return synced
+                        plain = (exact.get("plainLyrics") or "").strip()
+                        if plain:
+                            lrclib_plain_fallback = plain
+                except Exception:
+                    pass
+
+            queries: list[tuple[str, str]] = [(cleaned_title, cleaned_artist)]
+            if primary_artist and primary_artist != cleaned_artist:
+                queries.append((cleaned_title, primary_artist))
+            if raw_title and raw_title != cleaned_title:
+                queries.append((raw_title, primary_artist or cleaned_artist))
+
+            for q_title, q_artist in queries:
+                try:
+                    search_url = (
+                        "https://lrclib.net/api/search"
+                        f"?track_name={urllib.parse.quote(q_title)}"
+                        f"&artist_name={urllib.parse.quote(q_artist)}"
+                    )
+                    data = _fetch_json(search_url)
+                    if isinstance(data, list) and data:
+                        synced, plain = _pick_lrclib(data, duration_sec)
+                        if synced:
+                            return synced
+                        if plain and lrclib_plain_fallback is None:
+                            lrclib_plain_fallback = plain
+                except Exception as exc:
+                    log.warning("lrclib fetch failed for %s - %s: %s", q_title, q_artist, exc)
+
+        # 2. Fallback to YouTube Music (prefer timed lines if available)
+        if not video_id:
+            return lrclib_plain_fallback
 
         def _do_lyrics() -> Optional[str]:
             watch = self.api.get_watch_playlist(videoId=video_id)
             lyrics_id = watch.get("lyrics")
             if not lyrics_id:
                 return None
-            data = self.api.get_lyrics(lyrics_id)
+            try:
+                data = self.api.get_lyrics(lyrics_id, timestamps=True)
+            except TypeError:
+                data = self.api.get_lyrics(lyrics_id)
             if not data or not isinstance(data, dict):
                 return None
-            return str(data.get("lyrics", "")).strip() or None
+            if data.get("hasTimestamps") and isinstance(data.get("lyrics"), list):
+                lrc_lines: list[str] = []
+                for item in data["lyrics"]:
+                    if isinstance(item, dict):
+                        text = str(item.get("text", "")).strip()
+                        start_ms = item.get("start_time") or item.get("startTimeMs")
+                    else:
+                        text = str(getattr(item, "text", "")).strip()
+                        start_ms = getattr(item, "start_time", None)
+                    if text and start_ms is not None:
+                        lrc_lines.append(f"{_format_lrc_time(int(start_ms))} {text}")
+                if lrc_lines:
+                    return "\n".join(lrc_lines)
+            raw = data.get("lyrics")
+            if isinstance(raw, str):
+                return raw.strip() or None
+            if isinstance(raw, list):
+                joined = "\n".join(
+                    str(item.get("text", "") if isinstance(item, dict) else getattr(item, "text", "")).strip()
+                    for item in raw
+                ).strip()
+                return joined or None
+            return None
 
         try:
-            return _with_retry(
+            yt_lyrics = _with_retry(
                 _do_lyrics,
                 max_attempts=2,
                 base_delay=0.5,
                 operation_name=f"lyrics({video_id})",
             )
-        except Exception as exc: 
+            if yt_lyrics:
+                return yt_lyrics
+        except Exception as exc:
             log.warning("lyrics lookup failed for %s: %s", video_id, exc)
-            return None
+
+        return lrclib_plain_fallback
 
     def home(self, limit: int = 10) -> List[Dict[str, Any]]:
         """Fetch the dynamic YTMusic home feed and filter for playable tracks."""
@@ -239,7 +596,7 @@ class CatalogSource:
             raw = _with_retry(
                 _do_home,
                 max_attempts=2,
-                base_delay=0.6,
+                base_delay=0.25,
                 operation_name="get_home",
             )
         except Exception as exc:
@@ -331,7 +688,7 @@ class CatalogSource:
             return {"title": "Unknown", "tracks": []}
             
         import urllib.parse
-        if "spotify.com" in identifier:
+        if "spotify.com" in identifier or "spotify.link" in identifier:
             return self._import_spotify_playlist(identifier)
             
         if "list=" in identifier:
@@ -343,6 +700,8 @@ class CatalogSource:
                 pass
                 
         def _do_get() -> Dict[str, Any]:
+            if identifier.startswith("MPRE"):
+                return self.api.get_album(identifier)
             return self.api.get_playlist(playlistId=identifier, limit=300)
             
         try:
@@ -361,39 +720,37 @@ class CatalogSource:
         return {"title": title, "tracks": tracks}
 
     def _import_spotify_playlist(self, url: str) -> Dict[str, Any]:
-        """Scrape Spotify embed API for playlist tracks and match them to YT."""
-        import requests, re, json
+        """Scrape Spotify API for playlist/track metadata and match them to YT."""
         import concurrent.futures
+        import requests
+        from ember.importer import fetch_spotify_tracks
         
         try:
-            # Transform normal url to embed url
-            if "/playlist/" in url and "/embed/" not in url:
-                url = url.replace("/playlist/", "/embed/playlist/")
-            elif "/album/" in url and "/embed/" not in url:
-                url = url.replace("/album/", "/embed/album/")
-            
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-            r = requests.get(url, headers=headers, timeout=10)
-            
-            match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', r.text)
-            if not match:
-                log.warning("Could not find NEXT_DATA in Spotify embed")
-                return {"title": "Failed to Parse Spotify", "tracks": []}
-                
-            data = json.loads(match.group(1))
-            entity = data.get("props", {}).get("pageProps", {}).get("state", {}).get("data", {}).get("entity", {})
-            title = entity.get("name", "Spotify Import")
-            track_list = entity.get("trackList", [])
-            
+            # Resolve shortlinks
+            if "spotify.link" in url or "spotify.app.link" in url:
+                try:
+                    r = requests.head(url, allow_redirects=True, timeout=10)
+                    if r.url != url:
+                        url = r.url
+                    else:
+                        r = requests.get(url, timeout=10)
+                        url = r.url
+                except Exception as exc:
+                    log.warning("Failed to resolve spotify link: %s", exc)
+
+            # Use importer robust parsing
+            track_list = fetch_spotify_tracks(url)
             if not track_list:
-                return {"title": title, "tracks": []}
-                
+                return {"title": "Failed to Parse Spotify", "tracks": []}
+            
+            title = track_list[0].get("playlist_title") or "Spotify Import"
+
             # Limit to 100 tracks to avoid crazy ytmusic rate limiting / waiting forever
             track_list = track_list[:100]
             
             def _resolve_track(trk):
-                t_name = trk.get("title", "")
-                t_artist = trk.get("subtitle", "")
+                t_name = trk.get("title") or trk.get("name") or ""
+                t_artist = trk.get("subtitle") or trk.get("artist") or ""
                 if not t_name: return None
                 query = f"{t_name} {t_artist}".strip()
                 # Search ytmusic
@@ -423,30 +780,41 @@ class CatalogSource:
         if not isinstance(item, dict):
             return None
             
-        result_type = item.get("resultType") or "song"
-        category = str(item.get("category", "")).lower()
-        if "artist" in category or "profiles" in category:
-            result_type = "artist"
-        elif "playlist" in category or "albums" in category:
-            result_type = "playlist"
-            
-        video_id = item.get("videoId")
+        result_type = str(item.get("resultType") or item.get("type") or "").lower()
+        category = str(item.get("category") or "").lower()
+        video_id = str(item.get("videoId") or "").strip()
         browse_id = item.get("browseId")
-        
-        if not browse_id and result_type == "artist":
-            artists = item.get("artists")
-            if isinstance(artists, list) and len(artists) > 0 and isinstance(artists[0], dict):
-                browse_id = artists[0].get("id")
+        if result_type == "profile" or "artist" in category or "profiles" in category:
+            result_type = "artist"
+        elif "playlist" in category or result_type.endswith("playlist"):
+            result_type = "playlist"
+        elif "album" in category:
+            result_type = "album"
+        elif not result_type:
+            if video_id:
+                result_type = "song"
+            elif item.get("playlistId"):
+                result_type = "playlist"
+            elif browse_id and str(browse_id).startswith("MPRE"):
+                result_type = "album"
+            elif browse_id and str(browse_id).startswith("UC"):
+                result_type = "artist"
+            elif browse_id and str(browse_id).startswith("VL"):
+                result_type = "playlist"
 
-        if not video_id:
-            if browse_id:
-                video_id = browse_id
-                if not item.get("resultType"):
-                    if "artist" in category or "profiles" in category: result_type = "artist"
-                    elif "playlist" in category or "albums" in category: result_type = "playlist"
-            else:
-                return None
-                
+        # A browse identifier opens a page and cannot be sent to the player.
+        if result_type == "artist":
+            artists = item.get("artists")
+            if not browse_id and isinstance(artists, list) and artists and isinstance(artists[0], dict):
+                browse_id = artists[0].get("id")
+            video_id = browse_id or video_id
+        elif result_type in ("playlist", "album"):
+            video_id = item.get("playlistId") or browse_id or video_id
+        elif result_type not in ("song", "video"):
+            return None
+        if not video_id or not str(video_id).strip():
+            return None
+
         raw_dur = item.get(duration_key)
         if raw_dur is None:
             raw_dur = item.get("duration") or item.get("length") or ""

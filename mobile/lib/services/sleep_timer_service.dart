@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
+import 'package:ember_flutter/blocs/audio/audio_event.dart';
 
 class SleepTimerService {
   SleepTimerService._();
@@ -10,6 +11,8 @@ class SleepTimerService {
   Duration? _remaining;
   String? _activePreset;
   bool _isEndOfTrack = false;
+  AudioBloc? _activeAudioBloc;
+  double _lastAppliedVolume = 1.0;
 
   StreamSubscription? _trackSub;
 
@@ -23,6 +26,7 @@ class SleepTimerService {
   void startTimer(Duration duration, AudioBloc audioBloc, String preset) {
     cancel();
 
+    _activeAudioBloc = audioBloc;
     _remaining = duration;
     _activePreset = preset;
     _isEndOfTrack = false;
@@ -41,9 +45,12 @@ class SleepTimerService {
       // Smooth volume fade-out over final 15 seconds
       if (_remaining!.inSeconds <= 15) {
         final factor = (_remaining!.inSeconds / 15.0).clamp(0.0, 1.0);
-        try {
-          audioBloc.player.setVolume(factor);
-        } catch (_) {}
+        if ((factor - _lastAppliedVolume).abs() >= 0.03) {
+          _lastAppliedVolume = factor;
+          try {
+            audioBloc.player.setVolume(factor);
+          } catch (_) {}
+        }
       }
     });
   }
@@ -51,19 +58,29 @@ class SleepTimerService {
   void startEndOfTrack(AudioBloc audioBloc) {
     cancel();
 
+    _activeAudioBloc = audioBloc;
     _isEndOfTrack = true;
     _activePreset = 'End of Track';
+    final targetVideoId = audioBloc.state.currentTrack?['videoId'];
     _updateNotifiers();
 
     _trackSub = audioBloc.player.positionStream.listen((pos) async {
+      final currVideoId = audioBloc.state.currentTrack?['videoId'];
+      if (targetVideoId != null && currVideoId != null && currVideoId != targetVideoId) {
+        await _triggerSleep(audioBloc);
+        return;
+      }
       final dur = audioBloc.player.duration ?? Duration.zero;
       if (dur.inSeconds > 0) {
         final remainingSeconds = dur.inSeconds - pos.inSeconds;
         if (remainingSeconds <= 15 && remainingSeconds >= 0) {
           final factor = (remainingSeconds / 15.0).clamp(0.0, 1.0);
-          try {
-            audioBloc.player.setVolume(factor);
-          } catch (_) {}
+          if ((factor - _lastAppliedVolume).abs() >= 0.03) {
+            _lastAppliedVolume = factor;
+            try {
+              audioBloc.player.setVolume(factor);
+            } catch (_) {}
+          }
         }
         if (remainingSeconds <= 1 || pos >= dur) {
           await _triggerSleep(audioBloc);
@@ -74,9 +91,13 @@ class SleepTimerService {
 
   Future<void> _triggerSleep(AudioBloc audioBloc) async {
     try {
-      await audioBloc.player.pause();
-      // Restore standard volume for the next session
+      if (!audioBloc.isClosed) {
+        audioBloc.add(AudioPause());
+      } else {
+        await audioBloc.player.pause();
+      }
       await audioBloc.player.setVolume(1.0);
+      _lastAppliedVolume = 1.0;
     } catch (_) {}
     cancel();
   }
@@ -86,6 +107,13 @@ class SleepTimerService {
     _countdownTimer = null;
     _trackSub?.cancel();
     _trackSub = null;
+    if (_activeAudioBloc != null && !_activeAudioBloc!.isClosed && _lastAppliedVolume != 1.0) {
+      try {
+        _activeAudioBloc!.player.setVolume(1.0);
+      } catch (_) {}
+    }
+    _lastAppliedVolume = 1.0;
+    _activeAudioBloc = null;
     _remaining = null;
     _activePreset = null;
     _isEndOfTrack = false;

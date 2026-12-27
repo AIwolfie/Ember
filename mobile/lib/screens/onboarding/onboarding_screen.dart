@@ -1,6 +1,9 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
 
+import 'package:ember_flutter/screens/home/bloc/home_bloc.dart';
+import 'package:ember_flutter/screens/home/bloc/home_event.dart';
 import 'package:ember_flutter/services/python_service.dart';
 import 'package:ember_flutter/services/recommender_service.dart';
 import 'package:ember_flutter/theme.dart';
@@ -47,6 +50,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     }
 
     if (mounted) {
+      context.read<HomeBloc>().add(const HomeLoadRequested(forceRefresh: true));
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(builder: (_) => const MainLayout()),
       );

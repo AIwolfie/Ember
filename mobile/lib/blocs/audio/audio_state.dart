@@ -1,6 +1,7 @@
 import 'dart:ui';
 
 import 'package:equatable/equatable.dart';
+import 'package:just_audio/just_audio.dart';
 
 class AudioState extends Equatable {
   final List<Map<String, String>> queue;
@@ -10,6 +11,8 @@ class AudioState extends Equatable {
   final dynamic playerState; // just_audio PlayerState
   final int? resumePositionMs;
   final bool isFetchingStream;
+  final bool shuffleEnabled;
+  final LoopMode loopMode;
 
   const AudioState({
     this.queue = const [],
@@ -19,6 +22,8 @@ class AudioState extends Equatable {
     this.playerState,
     this.resumePositionMs,
     this.isFetchingStream = false,
+    this.shuffleEnabled = false,
+    this.loopMode = LoopMode.off,
   });
 
   AudioState copyWith({
@@ -29,15 +34,19 @@ class AudioState extends Equatable {
     dynamic playerState,
     int? resumePositionMs,
     bool? isFetchingStream,
+    bool? shuffleEnabled,
+    LoopMode? loopMode,
   }) {
     return AudioState(
       queue: queue ?? this.queue,
       nativeIndexOffset: nativeIndexOffset ?? this.nativeIndexOffset,
-      currentTrack: currentTrack ?? this.currentTrack, // allow null using specific pattern if needed, but here simple
+      currentTrack: currentTrack ?? this.currentTrack,
       dominantColor: dominantColor ?? this.dominantColor,
       playerState: playerState ?? this.playerState,
       resumePositionMs: resumePositionMs ?? this.resumePositionMs,
       isFetchingStream: isFetchingStream ?? this.isFetchingStream,
+      shuffleEnabled: shuffleEnabled ?? this.shuffleEnabled,
+      loopMode: loopMode ?? this.loopMode,
     );
   }
 
@@ -53,6 +62,8 @@ class AudioState extends Equatable {
       currentTrack: currentTrack ? null : this.currentTrack,
       dominantColor: dominantColor ? null : this.dominantColor,
       isFetchingStream: isFetchingStream,
+      shuffleEnabled: shuffleEnabled,
+      loopMode: loopMode,
     );
   }
 
@@ -65,5 +76,7 @@ class AudioState extends Equatable {
     playerState,
     resumePositionMs,
     isFetchingStream,
+    shuffleEnabled,
+    loopMode,
   ];
 }

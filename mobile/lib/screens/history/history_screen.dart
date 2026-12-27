@@ -1,9 +1,11 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
 import 'package:ember_flutter/blocs/audio/audio_event.dart';
+import 'package:ember_flutter/blocs/audio/audio_state.dart';
 import 'package:ember_flutter/blocs/storage/storage_bloc.dart';
 import 'package:ember_flutter/blocs/storage/storage_event.dart';
 import 'package:ember_flutter/blocs/storage/storage_state.dart';
@@ -11,7 +13,7 @@ import 'package:ember_flutter/services/recommender_service.dart';
 import 'package:ember_flutter/theme.dart';
 import 'package:ember_flutter/widgets/ember_app_bar.dart';
 import 'package:ember_flutter/widgets/mini_player.dart';
-import 'package:ember_flutter/screens/player/full_player_screen.dart';
+import 'package:ember_flutter/widgets/shared_ui.dart';
 
 class HistoryScreen extends StatefulWidget {
   const HistoryScreen({super.key});
@@ -33,19 +35,18 @@ class _HistoryScreenState extends State<HistoryScreen> {
   Future<void> _loadStats() async {
     final recommender = RecommenderService.instance;
     await recommender.initializeAffinities();
+    if (!mounted) return;
 
-    // Sort and get top 5
-    var entries = recommender.artistAffinityCache.entries.toList();
-    entries.sort((a, b) => b.value.compareTo(a.value));
-
+    final entries = recommender.getTopArtistAffinityEntries(limit: 5);
     setState(() {
-      _topArtists = Map.fromEntries(entries.take(5));
+      _topArtists = Map.fromEntries(entries);
       _isLoadingStats = false;
     });
   }
 
-  void _playSong(BuildContext context, Map<String, String> track) {
-    context.read<AudioBloc>().add(AudioPlayQueue([track], startIndex: 0));
+  void _playSong(BuildContext context, List<Map<String, String>> history, int index) {
+    HapticFeedback.selectionClick();
+    context.read<AudioBloc>().add(AudioPlayQueue(history, startIndex: index));
   }
 
   Widget _buildListeningStats() {
@@ -154,7 +155,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
 
               return ListView.builder(
                 physics: const ClampingScrollPhysics(),
-                padding: const EdgeInsets.only(bottom: 100),
+                padding: EdgeInsets.only(
+                  bottom: 110 + MediaQuery.of(context).padding.bottom,
+                ),
                 itemCount: history.length + 2, // 1 for stats, 1 for "Recent Plays" header
                 itemBuilder: (context, index) {
                   if (index == 0) return _buildListeningStats();
@@ -168,42 +171,97 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     );
                   }
 
-                  final track = history[index - 2];
-                  return ListTile(
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                    leading: ClipRRect(
-                      borderRadius: BorderRadius.circular(8),
-                      child: CachedNetworkImage(
-                        imageUrl: track['artworkUrl'] ?? '',
-                        width: 56,
-                        height: 56,
-                        fit: BoxFit.cover,
-                        placeholder: (context, url) => Container(width: 56, height: 56, color: YTColors.surfaceLight),
-                        errorWidget: (context, error, stackTrace) => Container(
-                          width: 56,
-                          height: 56,
-                          color: YTColors.surface,
-                          child: const Icon(Icons.music_note, color: YTColors.secondary),
+                  final itemIdx = index - 2;
+                  final track = history[itemIdx];
+                  final videoId = track['videoId'] ?? '';
+                  return BlocBuilder<AudioBloc, AudioState>(
+                    buildWhen: (prev, curr) {
+                      final prevActive = prev.currentTrack?['videoId'] == videoId;
+                      final currActive = curr.currentTrack?['videoId'] == videoId;
+                      if (!prevActive && !currActive) return false;
+                      return prevActive != currActive ||
+                          prev.playerState?.playing != curr.playerState?.playing ||
+                          prev.isFetchingStream != curr.isFetchingStream;
+                    },
+                    builder: (context, audioState) {
+                      final isCurrent = videoId.isNotEmpty &&
+                          audioState.currentTrack?['videoId'] == videoId;
+                      final isPlaying = audioState.playerState?.playing ?? false;
+                      final isBusy = audioState.isFetchingStream;
+
+                      return ListTile(
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                        leading: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(8),
+                              child: CachedNetworkImage(
+                                imageUrl: track['artworkUrl'] ?? '',
+                                width: 56,
+                                height: 56,
+                                memCacheWidth: 160,
+                                fit: BoxFit.cover,
+                                placeholder: (context, url) => Container(width: 56, height: 56, color: YTColors.surfaceLight),
+                                errorWidget: (context, error, stackTrace) => Container(
+                                  width: 56,
+                                  height: 56,
+                                  color: YTColors.surface,
+                                  child: const Icon(Icons.music_note, color: YTColors.secondary),
+                                ),
+                              ),
+                            ),
+                            if (isCurrent)
+                              Container(
+                                width: 56,
+                                height: 56,
+                                decoration: BoxDecoration(
+                                  color: Colors.black54,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Center(
+                                  child: isBusy
+                                      ? SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(strokeWidth: 2, color: YTColors.primary),
+                                        )
+                                      : Icon(
+                                          isPlaying ? Icons.equalizer : Icons.pause_rounded,
+                                          color: YTColors.primary,
+                                          size: 22,
+                                        ),
+                                ),
+                              ),
+                          ],
                         ),
-                      ),
-                    ),
-                    title: Text(
-                      track['title'] ?? 'Unknown',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: YTColors.primary, fontWeight: FontWeight.bold, fontSize: 16),
-                    ),
-                    subtitle: Padding(
-                      padding: const EdgeInsets.only(top: 4.0),
-                      child: Text(
-                        track['artist'] ?? '',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: YTColors.secondary, fontSize: 14),
-                      ),
-                    ),
-                    trailing: const Icon(Icons.play_arrow_rounded, color: YTColors.secondary),
-                    onTap: () => _playSong(context, track),
+                        title: Text(
+                          track['title'] ?? 'Unknown',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: isCurrent ? YTColors.primary : Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 16,
+                          ),
+                        ),
+                        subtitle: Padding(
+                          padding: const EdgeInsets.only(top: 4.0),
+                          child: Text(
+                            track['artist'] ?? '',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: YTColors.secondary, fontSize: 14),
+                          ),
+                        ),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.more_vert_rounded, color: YTColors.secondary),
+                          onPressed: () => SharedUI.showTrackOptions(context, track),
+                        ),
+                        onLongPress: () => SharedUI.showTrackOptions(context, track),
+                        onTap: () => _playSong(context, history, itemIdx),
+                      );
+                    },
                   );
                 },
               );

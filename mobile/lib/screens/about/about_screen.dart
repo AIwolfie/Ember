@@ -180,7 +180,7 @@ class AboutScreen extends StatelessWidget {
             FutureBuilder<PackageInfo>(
                 future: PackageInfo.fromPlatform(),
                 builder: (context, snapshot) {
-                  final version = snapshot.hasData ? "v${snapshot.data!.version}" : "v1.0.1";
+                  final version = snapshot.hasData ? "v${snapshot.data!.version}" : "v1.0.5";
                   return Container(
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                     decoration: BoxDecoration(
@@ -263,7 +263,7 @@ class AboutScreen extends StatelessWidget {
       content: 'Built with the goal of keeping music playback simple, highly accessible, and totally transparent.',
       color: activePrimary,
       action: InkWell(
-        onTap: () => _launchUrl('https://github.com/KenilPatel0/Ember'),
+        onTap: () => _launchUrl('https://github.com/techXkenil/Ember'),
         borderRadius: BorderRadius.circular(20),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),

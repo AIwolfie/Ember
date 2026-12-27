@@ -1,6 +1,7 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
 import 'package:ember_flutter/blocs/audio/audio_event.dart';
+import 'package:ember_flutter/blocs/audio/audio_state.dart';
 import 'package:ember_flutter/blocs/storage/storage_bloc.dart';
 import 'package:ember_flutter/blocs/storage/storage_event.dart';
 import 'package:ember_flutter/blocs/storage/storage_state.dart';
@@ -13,6 +14,7 @@ import 'package:ember_flutter/utils/result.dart';
 import 'package:ember_flutter/widgets/bento_tile.dart';
 import 'package:ember_flutter/widgets/playlist_sheet.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../../widgets/shared_ui.dart';
@@ -28,31 +30,17 @@ class LibraryScreen extends StatefulWidget {
 }
 
 class _LibraryScreenState extends State<LibraryScreen> {
-  List<Map<String, String>> _recentlyPlayed = [];
-  bool _isLoadingRecent = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadRecentlyPlayed();
-  }
-
-  Future<void> _loadRecentlyPlayed() async {
-    final history = await DatabaseService.instance.getPlayHistory();
+  List<Map<String, String>> _buildRecentList(List<Map<String, String>> history) {
     final Set<String> seen = {};
     final List<Map<String, String>> uniqueHistory = [];
-    for (var track in history) {
-      if (track['videoId'] != null && !seen.contains(track['videoId']!)) {
-        seen.add(track['videoId']!);
+    for (final track in history) {
+      final id = track['videoId'];
+      if (id != null && id.isNotEmpty && seen.add(id)) {
         uniqueHistory.add(track);
+        if (uniqueHistory.length == 20) break;
       }
     }
-    if (mounted) {
-      setState(() {
-        _recentlyPlayed = uniqueHistory.take(20).toList();
-        _isLoadingRecent = false;
-      });
-    }
+    return uniqueHistory;
   }
 
   void _showImportPlaylistDialog(BuildContext context) {
@@ -169,7 +157,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           },
         );
       },
-    );
+    ).whenComplete(urlController.dispose);
   }
 
   @override
@@ -177,7 +165,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
     return BlocBuilder<ThemeCubit, EmberThemeOption>(
       builder: (context, themeOption) {
         return BlocBuilder<StorageBloc, StorageState>(
+          buildWhen: (previous, current) =>
+              !identical(previous.playHistory, current.playHistory) ||
+              !identical(previous.playlists, current.playlists) ||
+              !identical(previous.favorites, current.favorites),
           builder: (context, storage) {
+            final recentTracks = _buildRecentList(storage.playHistory);
             return Scaffold(
               backgroundColor: YTColors.background,
               body: CustomScrollView(
@@ -237,7 +230,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   ),
 
                   // 1. Recently Played Section
-                  if (!_isLoadingRecent && _recentlyPlayed.isNotEmpty)
+                  if (recentTracks.isNotEmpty)
                     SliverToBoxAdapter(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -259,10 +252,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
                               scrollDirection: Axis.horizontal,
                               physics: const ClampingScrollPhysics(),
                               padding: const EdgeInsets.symmetric(horizontal: 20),
-                              itemCount: _recentlyPlayed.length,
+                              itemCount: recentTracks.length,
                               itemBuilder: (context, index) {
-                                final track = _recentlyPlayed[index];
-                                return _buildRecentCard(context, track, index);
+                                final track = recentTracks[index];
+                                return _buildRecentCard(context, recentTracks, track, index);
                               },
                             ),
                           ),
@@ -393,92 +386,141 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
-  Widget _buildRecentCard(BuildContext context, Map<String, String> track, int index) {
-    return Container(
-      width: 110,
-      margin: const EdgeInsets.only(right: 14),
-      child: InkWell(
-        onTap: () {
-          context.read<AudioBloc>().add(
-                AudioPlayQueue(_recentlyPlayed, startIndex: index),
-              );
-        },
-        borderRadius: BorderRadius.circular(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Stack(
+  Widget _buildRecentCard(
+    BuildContext context,
+    List<Map<String, String>> queue,
+    Map<String, String> track,
+    int index,
+  ) {
+    final videoId = track['videoId'] ?? '';
+    return BlocSelector<AudioBloc, AudioState, ({bool playing, bool busy})?>(
+      selector: (state) => videoId.isNotEmpty && state.currentTrack?['videoId'] == videoId
+          ? (playing: state.playerState?.playing == true, busy: state.isFetchingStream)
+          : null,
+      builder: (context, status) {
+        final isCurrent = status != null;
+        final isPlaying = status?.playing ?? false;
+        final isBusy = status?.busy ?? false;
+
+        return Container(
+          width: 110,
+          margin: const EdgeInsets.only(right: 14),
+          child: InkWell(
+            onTapDown: (_) => context.read<AudioBloc>().prepareTrack(track),
+            onTap: () {
+              HapticFeedback.selectionClick();
+              context.read<AudioBloc>().add(
+                    AudioPlayQueue(queue, startIndex: index),
+                  );
+            },
+            onLongPress: () => SharedUI.showTrackOptions(context, track),
+            borderRadius: BorderRadius.circular(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: CachedNetworkImage(
-                    imageUrl: track['artworkUrl'] ?? '',
-                    width: 110,
-                    height: 110,
-                    fit: BoxFit.cover,
-                    placeholder: (_, __) => Container(
-                      width: 110,
-                      height: 110,
-                      color: YTColors.surfaceLight,
-                    ),
-                    errorWidget: (_, __, ___) => Container(
-                      width: 110,
-                      height: 110,
-                      color: YTColors.surfaceLight,
-                      child: const Icon(
-                        Icons.music_note_rounded,
-                        color: Colors.white54,
-                        size: 36,
+                Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: CachedNetworkImage(
+                        imageUrl: track['artworkUrl'] ?? '',
+                        width: 110,
+                        height: 110,
+                        memCacheWidth: 240,
+                        fit: BoxFit.cover,
+                        placeholder: (_, __) => Container(
+                          width: 110,
+                          height: 110,
+                          color: YTColors.surfaceLight,
+                        ),
+                        errorWidget: (_, __, ___) => Container(
+                          width: 110,
+                          height: 110,
+                          color: YTColors.surfaceLight,
+                          child: const Icon(
+                            Icons.music_note_rounded,
+                            color: Colors.white54,
+                            size: 36,
+                          ),
+                        ),
                       ),
                     ),
+                    if (isCurrent)
+                      Container(
+                        width: 110,
+                        height: 110,
+                        decoration: BoxDecoration(
+                          color: Colors.black54,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Center(
+                          child: isBusy
+                              ? SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2.2,
+                                    color: YTColors.primary,
+                                  ),
+                                )
+                              : Icon(
+                                  isPlaying
+                                      ? Icons.equalizer
+                                      : Icons.pause_rounded,
+                                  color: YTColors.primary,
+                                  size: 32,
+                                ),
+                        ),
+                      ),
+                    Positioned(
+                      top: 4,
+                      right: 4,
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          onTap: () => SharedUI.showTrackOptions(context, track),
+                          borderRadius: BorderRadius.circular(16),
+                          child: Container(
+                            padding: const EdgeInsets.all(4),
+                            decoration: const BoxDecoration(
+                              color: Colors.black54,
+                              shape: BoxShape.circle,
+                            ),
+                            child: const Icon(
+                              Icons.more_vert_rounded,
+                              color: Colors.white,
+                              size: 16,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  track['title'] ?? 'Unknown',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: isCurrent ? YTColors.primary : Colors.white,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
-                Positioned(
-                  top: 4,
-                  right: 4,
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      onTap: () => SharedUI.showTrackOptions(context, track),
-                      borderRadius: BorderRadius.circular(16),
-                      child: Container(
-                        padding: const EdgeInsets.all(4),
-                        decoration: const BoxDecoration(
-                          color: Colors.black54,
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(
-                          Icons.more_vert_rounded,
-                          color: Colors.white,
-                          size: 16,
-                        ),
-                      ),
-                    ),
-                  ),
+                const SizedBox(height: 2),
+                Text(
+                  track['artist'] ?? 'Unknown',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: YTColors.secondary, fontSize: 11),
                 ),
               ],
             ),
-            const SizedBox(height: 6),
-            Text(
-              track['title'] ?? 'Unknown',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              track['artist'] ?? 'Unknown',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: YTColors.secondary, fontSize: 11),
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
