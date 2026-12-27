@@ -8,6 +8,10 @@ on:
       - 'mobile/**'
       - '.github/workflows/pipeline.yml'
 
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
 jobs:
   build_and_deploy:
     if: ${{ !contains(github.event.head_commit.message, '[skip android release]') }}
@@ -16,45 +20,39 @@ jobs:
       contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.47.5'
           channel: 'stable'
           cache: true
 
-      - name: Extract version from pubspec
-        id: extract_version
-        run: |
-          VERSION=$(grep '^version: ' mobile/pubspec.yaml | awk '{print $2}' | tr -d '\r')
-          echo "APP_VERSION=$VERSION" >> $GITHUB_ENV
-          VERSION_NAME=$(echo $VERSION | cut -d '+' -f 1)
-          echo "APP_VERSION_NAME=$VERSION_NAME" >> $GITHUB_ENV
-          
-      - name: Setup Shorebird
-        uses: shorebirdtech/setup-shorebird@v1
-        with:
-          cache: true
-
-      - name: Inject .env config
-        run: |
-          echo "GROQ_KEY=${{ secrets.GROQ_KEY }}" > mobile/.env
-
-      - name: Get Dependencies
-        run: flutter pub get
+      - name: Check mobile code before publishing
         working-directory: mobile
+        run: |
+          flutter pub get
+          dart analyze --fatal-infos lib test
+          flutter test --no-pub --concurrency=2 --reporter expanded
+
+      - name: Extract version from pubspec
+        run: |
+          VERSION=$(awk '/^version: / {print $2}' mobile/pubspec.yaml | tr -d '\r')
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "APP_VERSION_NAME=${VERSION%+*}" >> "$GITHUB_ENV"
 
       - name: Check Shorebird Token
         id: check_token
@@ -69,6 +67,12 @@ jobs:
             echo "HAS_TOKEN=true" >> $GITHUB_ENV
           fi
 
+      - name: Setup Shorebird
+        if: env.HAS_TOKEN == 'true'
+        uses: shorebirdtech/setup-shorebird@v1
+        with:
+          cache: true
+
       - name: Check Shorebird Releases
         if: env.HAS_TOKEN == 'true'
         id: shorebird_check
@@ -76,13 +80,18 @@ jobs:
           SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
         run: |
           cd mobile
-          if shorebird releases list | grep -q "${{ env.APP_VERSION }}"; then
-            echo "IS_PATCH=true" >> $GITHUB_ENV
-            echo "Branch version exists. We will push an OTA PATCH."
-          else
-            echo "IS_PATCH=false" >> $GITHUB_ENV
-            echo "Branch version is NEW. We will release a BASE APK."
-          fi
+          # A failed lookup must never be interpreted as a new base release.
+          shorebird releases list --platform android --json > "$RUNNER_TEMP/shorebird-releases.json"
+          python - "$RUNNER_TEMP/shorebird-releases.json" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1], encoding="utf-8") as source:
+              response = json.load(source)
+          if response["status"] != "success":
+              raise RuntimeError("Could not determine the Android release version")
+          versions = {release["version"] for release in response["data"]["releases"]}
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print("IS_PATCH=" + str(os.environ["APP_VERSION"] in versions).lower(), file=env)
+          PY
 
       - name: Create Shorebird Base Release
         if: env.HAS_TOKEN == 'true' && env.IS_PATCH == 'false'
@@ -96,7 +105,7 @@ jobs:
         if: env.HAS_TOKEN == 'false'
         run: |
           cd mobile
-          flutter build apk --release
+          flutter build apk --release --target-platform android-arm64 --no-pub --split-debug-info=build/app/outputs/symbols
 
       - name: Commit APK to repository
         if: env.IS_PATCH == 'false'
@@ -111,14 +120,16 @@ jobs:
           fi
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add Android_APK/
+          git add -- Android_APK/Ember_Latest.apk "Android_APK/Ember_v${APP_VERSION_NAME}.apk"
           # Skip CI flag prevents infinite trigger loops
-          git commit -m "Auto-build: Update Android_APK to v${{ env.APP_VERSION_NAME }} [skip ci]" || echo "No changes to commit"
-          git push
+          if ! git diff --cached --quiet; then
+            git commit -m "Auto-build: Update Android_APK to v$APP_VERSION_NAME [skip ci]"
+            git push
+          fi
 
       - name: Create GitHub Release
         if: env.IS_PATCH == 'false'
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ env.APP_VERSION_NAME }}
           name: Auto Release v${{ env.APP_VERSION_NAME }}
@@ -127,11 +138,11 @@ jobs:
             Android_APK/Ember_v${{ env.APP_VERSION_NAME }}.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          
+
       - name: Create Shorebird OTA Patch
         if: env.HAS_TOKEN == 'true' && env.IS_PATCH == 'true'
         env:
           SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
         run: |
           cd mobile
-          shorebird patch android --allow-native-diffs --allow-asset-diffs --no-confirm
+          shorebird patch android --release-version "$APP_VERSION" --no-confirm

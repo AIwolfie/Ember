@@ -1,58 +1,55 @@
-name: Compile APK on Push (For PRs & Branches)
+name: Android preview
 
 on:
   push:
-    branches:
-      - '**'
+    branches-ignore: [main]
   pull_request:
-    branches:
-      - '**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build_and_commit_apk:
-    # We only run this on branches/forks, NOT on the original repo's main branch 
-    # to avoid conflicting with pipeline.yml
-    if: github.ref != 'refs/heads/main' || github.event_name == 'pull_request'
+  build_apk:
+    # Same-repository PRs already have a push build for their head commit.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
         with:
-          distribution: 'temurin'
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
           java-version: '17'
 
-      - name: Setup Python 3.11
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
-          channel: 'stable'
+          flutter-version: '3.47.5'
+          channel: stable
+          cache: true
 
-      - name: Build Standard APK
-        run: |
-          cd mobile
-          echo "GROQ_KEY=${{ secrets.GROQ_KEY }}" > .env
-          flutter pub get
-          flutter build apk --release
+      - run: flutter pub get
+      - name: Build ARM64 preview
+        run: flutter build apk --release --target-platform android-arm64 --no-pub
 
-      - name: Commit APK to Repository
-        run: |
-          # Push the APK to the root folder out of mobile
-          mkdir -p Android_APK
-          cp mobile/build/app/outputs/flutter-apk/app-release.apk Android_APK/Preview_Build.apk
-          
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          
-          git add Android_APK/Preview_Build.apk
-          # Skip CI flag prevents infinite trigger loops
-          git commit -m "Auto-build: Add Preview APK for Pull Request [skip ci]" || echo "No changes to commit"
-          git push
+      - name: Upload preview for reviewers
+        uses: actions/upload-artifact@v7
+        with:
+          name: Ember-android-arm64-${{ github.sha }}
+          path: mobile/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
