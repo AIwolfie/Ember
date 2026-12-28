@@ -295,19 +295,19 @@ class CatalogSource:
         if not mood_clean:
             return []
         alias_map = {
-            "relax": "chill",
-            "chill": "chill",
-            "workout": "workout",
-            "energize": "energize",
-            "commute": "commute",
-            "focus": "focus",
-            "party": "party",
-            "feel good": "feel good",
-            "sleep": "sleep",
-            "romance": "romance",
-            "sad": "sad",
+            "relax": ("chill", "relax", "calm"),
+            "chill": ("chill", "relax"),
+            "workout": ("workout", "fitness"),
+            "energize": ("energize", "energy", "feel good", "boost"),
+            "commute": ("commute", "drive", "road"),
+            "focus": ("focus", "study"),
+            "party": ("party", "dance"),
+            "feel good": ("feel good", "happy"),
+            "sleep": ("sleep", "night"),
+            "romance": ("romance", "love"),
+            "sad": ("sad", "melancholy"),
         }
-        target = alias_map.get(mood_clean.lower(), mood_clean.lower())
+        targets = alias_map.get(mood_clean.lower(), (mood_clean.lower(),))
         try:
             global _MOOD_CATS_CACHE
             cats: Optional[Dict[str, Any]] = None
@@ -329,11 +329,14 @@ class CatalogSource:
                         _MOOD_CATS_CACHE = (now_mono, cats)
 
             matched_params = None
-            for entries in (cats or {}).values():
-                for entry in entries or []:
-                    title = str(entry.get("title") or "").strip().lower()
-                    if title == target or target in title:
-                        matched_params = entry.get("params")
+            for target in targets:
+                for entries in (cats or {}).values():
+                    for entry in entries or []:
+                        title = str(entry.get("title") or "").strip().lower()
+                        if title == target or target in title:
+                            matched_params = entry.get("params")
+                            break
+                    if matched_params:
                         break
                 if matched_params:
                     break
@@ -681,50 +684,128 @@ class CatalogSource:
             log.warning("artist_details failed: %s", exc)
             return {}
 
+    @staticmethod
+    def _extract_youtube_video_id(identifier: str) -> str:
+        """Extract a YouTube / YouTube Music videoId from a URL if present."""
+        import urllib.parse
+
+        parsed = urllib.parse.urlparse(identifier.strip())
+        host = (parsed.netloc or "").lower()
+        path = (parsed.path or "").strip("/")
+        qs = urllib.parse.parse_qs(parsed.query)
+        if qs.get("v"):
+            return str(qs["v"][0]).strip()
+        if host.endswith("youtu.be") and path:
+            return path.split("/")[0].strip()
+        for prefix in ("shorts/", "live/", "embed/", "watch/"):
+            if path.startswith(prefix):
+                return path[len(prefix):].split("/")[0].strip()
+        return ""
+
+    def _import_single_youtube_song(self, video_id: str) -> Dict[str, Any]:
+        """Resolve metadata for a single YouTube / YouTube Music song URL."""
+        video_id = (video_id or "").strip()
+        if not video_id:
+            return {"title": "Failed to Import", "kind": "single", "tracks": []}
+
+        song: Optional[Song] = None
+        try:
+            watch = _with_retry(
+                lambda: self.api.get_watch_playlist(videoId=video_id, limit=1),
+                max_attempts=2,
+                base_delay=0.4,
+                operation_name=f"watch_single({video_id})",
+            )
+            for item in (watch or {}).get("tracks") or []:
+                if isinstance(item, dict) and (item.get("videoId") or "") == video_id:
+                    song = self._build(item, duration_key="length")
+                    if song:
+                        break
+        except Exception as exc:
+            log.debug("watch_playlist single lookup failed for %s: %s", video_id, exc)
+
+        if song is None:
+            try:
+                raw = _with_retry(
+                    lambda: self.api.get_song(video_id),
+                    max_attempts=2,
+                    base_delay=0.4,
+                    operation_name=f"get_song({video_id})",
+                )
+                vd = (raw or {}).get("videoDetails") or {}
+                if vd.get("videoId") or vd.get("title"):
+                    song = self._build(
+                        {
+                            "videoId": vd.get("videoId") or video_id,
+                            "title": vd.get("title") or "Untitled",
+                            "author": vd.get("author") or "Unknown Artist",
+                            "duration": vd.get("lengthSeconds") or "",
+                            "thumbnails": (vd.get("thumbnail") or {}).get("thumbnails") or [],
+                            "resultType": "song",
+                        }
+                    )
+            except Exception as exc:
+                log.warning("single song lookup failed for %s: %s", video_id, exc)
+
+        if song is None:
+            return {"title": "Failed to Import", "kind": "single", "tracks": []}
+        return {"title": song.title, "kind": "single", "tracks": [song]}
+
     def import_playlist(self, identifier: str) -> Dict[str, Any]:
-        """Fetch playlist tracks by URL or ID."""
+        """Fetch playlist, album, or single song tracks by URL or ID."""
         identifier = identifier.strip()
         if not identifier:
-            return {"title": "Unknown", "tracks": []}
-            
+            return {"title": "Unknown", "kind": "playlist", "tracks": []}
+
         import urllib.parse
         if "spotify.com" in identifier or "spotify.link" in identifier:
             return self._import_spotify_playlist(identifier)
-            
-        if "list=" in identifier:
-            try:
-                parsed = urllib.parse.urlparse(identifier)
-                qs = urllib.parse.parse_qs(parsed.query)
-                identifier = qs.get("list", [identifier])[0]
-            except Exception:
-                pass
-                
+
+        parsed = urllib.parse.urlparse(identifier)
+        qs = urllib.parse.parse_qs(parsed.query)
+        list_id = str(qs.get("list", [""])[0]).strip()
+        video_id = self._extract_youtube_video_id(identifier)
+        is_playlist_path = "/playlist" in (parsed.path or "").lower()
+        is_radio_or_system_list = list_id.upper().startswith(("RD", "LL", "WL", "LM"))
+
+        if video_id and not is_playlist_path and (not list_id or is_radio_or_system_list):
+            return self._import_single_youtube_song(video_id)
+
+        if list_id:
+            identifier = list_id
+
         def _do_get() -> Dict[str, Any]:
             if identifier.startswith("MPRE"):
                 return self.api.get_album(identifier)
             return self.api.get_playlist(playlistId=identifier, limit=300)
-            
+
         try:
             data = _with_retry(_do_get, max_attempts=2, base_delay=0.6, operation_name=f"playlist({identifier})")
         except Exception as exc:
+            if video_id:
+                return self._import_single_youtube_song(video_id)
             log.warning("playlist import failed: %s", exc)
-            return {"title": "Failed to Import", "tracks": []}
-            
+            return {"title": "Failed to Import", "kind": "playlist", "tracks": []}
+
         title = data.get("title", "Imported Playlist")
         tracks = []
         for item in data.get("tracks", []):
             song = self._build(item)
             if song:
                 tracks.append(song)
-                
-        return {"title": title, "tracks": tracks}
+
+        kind = "album" if identifier.startswith("MPRE") else "playlist"
+        return {"title": title, "kind": kind, "tracks": tracks}
 
     def _import_spotify_playlist(self, url: str) -> Dict[str, Any]:
         """Scrape Spotify API for playlist/track metadata and match them to YT."""
         import concurrent.futures
         import requests
-        from ember.importer import fetch_spotify_tracks
-        
+        try:
+            from ember.importer import extract_spotify_id, fetch_spotify_tracks
+        except ImportError:
+            from importer import extract_spotify_id, fetch_spotify_tracks
+
         try:
             # Resolve shortlinks
             if "spotify.link" in url or "spotify.app.link" in url:
@@ -741,37 +822,48 @@ class CatalogSource:
             # Use importer robust parsing
             track_list = fetch_spotify_tracks(url)
             if not track_list:
-                return {"title": "Failed to Parse Spotify", "tracks": []}
-            
+                return {"title": "Failed to Parse Spotify", "kind": "playlist", "tracks": []}
+
             title = track_list[0].get("playlist_title") or "Spotify Import"
+            entity_type = track_list[0].get("entity_type") or extract_spotify_id(url)[0]
+            kind = "single" if entity_type == "track" else ("album" if entity_type == "album" else "playlist")
 
             # Limit to 100 tracks to avoid crazy ytmusic rate limiting / waiting forever
             track_list = track_list[:100]
-            
+
             def _resolve_track(trk):
-                t_name = trk.get("title") or trk.get("name") or ""
-                t_artist = trk.get("subtitle") or trk.get("artist") or ""
-                if not t_name: return None
+                t_name = str(trk.get("title") or trk.get("name") or "").strip()
+                raw_artist = trk.get("subtitle") or trk.get("artist") or ""
+                if isinstance(raw_artist, list):
+                    raw_artist = ", ".join(
+                        str(a.get("name") or "") if isinstance(a, dict) else str(a)
+                        for a in raw_artist
+                    )
+                t_artist = str(raw_artist).strip()
+                if not t_name:
+                    return None
                 query = f"{t_name} {t_artist}".strip()
                 # Search ytmusic
                 try:
                     res = self.api.search(query, filter="songs", limit=1)
+                    if not res:
+                        res = self.api.search(query, limit=1)
                     if res:
                         return self._build(res[0])
                 except Exception:
                     pass
                 return None
-                
+
             tracks = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
                 for yt_song in executor.map(_resolve_track, track_list):
                     if yt_song:
                         tracks.append(yt_song)
-                        
-            return {"title": title, "tracks": tracks}
+
+            return {"title": title, "kind": kind, "tracks": tracks}
         except Exception as exc:
             log.warning("Spotify playlist import failed: %s", exc)
-            return {"title": "Spotify Import Failed", "tracks": []}
+            return {"title": "Spotify Import Failed", "kind": "playlist", "tracks": []}
 
     # ----------------------------------------------------------------- parsing
     @staticmethod

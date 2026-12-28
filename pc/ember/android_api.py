@@ -47,6 +47,7 @@ def _get_catalog(*, interactive: bool = False) -> CatalogSource:
 
 _MOBILE_STREAM_OPTIONS: Dict[str, Any] = {
     "js_runtimes": {},
+    "socket_timeout": 6,
     "youtube_include_dash_manifest": False,
     "youtube_include_hls_manifest": False,
     "extractor_args": {

@@ -353,7 +353,7 @@ class PythonService {
         final Map<dynamic, dynamic> result = await _channel.invokeMethod(
           'get_stream_url',
           {'videoId': videoId, 'forceRefresh': forceRefresh, 'preload': ownsPreloadSlot},
-        ).timeout(const Duration(seconds: 15));
+        ).timeout(const Duration(seconds: 12));
         final data = result.map(
           (key, value) => MapEntry(key.toString(), value?.toString()),
         );
@@ -548,7 +548,7 @@ class PythonService {
     try {
       final String result = await _channel.invokeMethod('import_playlist', {
         'identifier': identifier,
-      });
+      }).timeout(const Duration(seconds: 25));
       final decoded = jsonDecode(result) as Map<String, dynamic>;
       if ((decoded['tracks'] as List?)?.isNotEmpty ?? false) {
         _putBounded(

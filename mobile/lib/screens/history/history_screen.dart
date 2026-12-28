@@ -189,7 +189,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
                       final isPlaying = audioState.playerState?.playing ?? false;
                       final isBusy = audioState.isFetchingStream;
 
-                      return ListTile(
+                      return Listener(
+                        behavior: HitTestBehavior.translucent,
+                        onPointerDown: (_) =>
+                            context.read<AudioBloc>().prepareTrack(track),
+                        child: ListTile(
                         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                         leading: Stack(
                           alignment: Alignment.center,
@@ -258,8 +262,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
                           icon: const Icon(Icons.more_vert_rounded, color: YTColors.secondary),
                           onPressed: () => SharedUI.showTrackOptions(context, track),
                         ),
-                        onLongPress: () => SharedUI.showTrackOptions(context, track),
-                        onTap: () => _playSong(context, history, itemIdx),
+                          onLongPress: () => SharedUI.showTrackOptions(context, track),
+                          onTap: () => _playSong(context, history, itemIdx),
+                        ),
                       );
                     },
                   );

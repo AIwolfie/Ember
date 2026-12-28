@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:ember_flutter/theme.dart';
 import 'package:flutter/material.dart';
@@ -14,7 +16,8 @@ import '../blocs/storage/storage_state.dart';
 import '../screens/player/full_player_screen.dart';
 
 class MiniPlayer extends StatefulWidget {
-  const MiniPlayer({super.key});
+  final bool floating;
+  const MiniPlayer({super.key, this.floating = false});
 
   @override
   State<MiniPlayer> createState() => _MiniPlayerState();
@@ -372,14 +375,53 @@ class _MiniPlayerState extends State<MiniPlayer>
           ),
           onHorizontalDragCancel: _onHorizontalDragCancel,
           onTap: () => _openFullPlayer(context),
-          child: ClipRect(
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 280),
-              curve: Curves.easeOut,
-              color: state.dominantColor?.withValues(alpha: 0.88) ??
-                  YTColors.surface.withValues(alpha: 0.94),
-              height: 64,
-                child: Stack(
+          child: Padding(
+            padding: widget.floating
+                ? const EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 8.0)
+                : EdgeInsets.zero,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: widget.floating
+                    ? BorderRadius.circular(22)
+                    : BorderRadius.zero,
+                border: widget.floating
+                    ? Border.all(
+                        color: Colors.white.withValues(alpha: 0.14),
+                        width: 1,
+                      )
+                    : Border(
+                        top: BorderSide(
+                          color: Colors.white.withValues(alpha: 0.08),
+                          width: 0.75,
+                        ),
+                      ),
+                boxShadow: widget.floating
+                    ? [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.36),
+                          blurRadius: 20,
+                          offset: const Offset(0, 8),
+                        ),
+                      ]
+                    : null,
+              ),
+              child: ClipRRect(
+                borderRadius: widget.floating
+                    ? BorderRadius.circular(22)
+                    : BorderRadius.zero,
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 22.0, sigmaY: 22.0),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 280),
+                    curve: Curves.easeOut,
+                    color: state.dominantColor?.withValues(
+                          alpha: widget.floating ? 0.62 : 0.82,
+                        ) ??
+                        YTColors.surface.withValues(
+                          alpha: widget.floating ? 0.78 : 0.90,
+                        ),
+                    height: 64,
+                    child: Stack(
                   children: [
                     Padding(
                       padding: const EdgeInsets.only(left: 16.0, right: 8.0),
@@ -621,8 +663,11 @@ class _MiniPlayerState extends State<MiniPlayer>
                   ],
                 ),
               ),
+            ),
           ),
-        );
+        ),
+      ),
+    );
       },
     );
   }

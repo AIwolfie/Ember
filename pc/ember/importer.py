@@ -15,14 +15,34 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-from .models import Song
-from .utils import clock
+try:
+    from .models import Song
+    from .utils import clock
+except ImportError:
+    from models import Song
+    from utils import clock
 
 log = logging.getLogger(__name__)
 
-SPOTIFY_URL_RE = re.compile(r"https?://open\.spotify\.com/(?:intl-[a-z]+/)?(playlist|album|track)/([a-zA-Z0-9]+)")
+SPOTIFY_URL_RE = re.compile(r"https?://open\.spotify\.com/(?:intl-[a-z]+/)?(?:embed/)?(playlist|album|track)/([a-zA-Z0-9]+)")
 YOUTUBE_PLAYLIST_RE = re.compile(r"https?://(?:www\.|music\.)?youtube\.com/playlist\?list=([a-zA-Z0-9_-]+)")
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+
+def _spotify_artist_text(raw: Any) -> str:
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, dict):
+        return str(raw.get("name") or "").strip()
+    if isinstance(raw, list):
+        names = [
+            str(entry.get("name") or "").strip()
+            if isinstance(entry, dict)
+            else str(entry).strip()
+            for entry in raw
+        ]
+        return ", ".join(n for n in names if n)
+    return ""
 
 
 def is_playlist_url(text: str) -> bool:
@@ -42,7 +62,7 @@ def extract_spotify_id(url: str) -> tuple[str, str]:
 
 
 def fetch_spotify_tracks(url: str, timeout: float = 8.0) -> List[Dict[str, Any]]:
-    """Scrape public Spotify embed metadata for tracks in a playlist or album."""
+    """Scrape public Spotify embed metadata for tracks in a playlist, album, or single track."""
     match = SPOTIFY_URL_RE.search(url.strip())
     if not match:
         return []
@@ -69,13 +89,14 @@ def fetch_spotify_tracks(url: str, timeout: float = 8.0) -> List[Dict[str, Any]]
         if not track_list and entity_type == "track":
             # Single track fallback
             name = entity.get("name") or entity.get("title")
-            artist = entity.get("subtitle") or entity.get("artists", "")
+            artist = _spotify_artist_text(entity.get("subtitle")) or _spotify_artist_text(entity.get("artists"))
             duration = entity.get("duration", 0)
             if name:
                 track_list = [{"title": name, "subtitle": artist, "duration": duration}]
 
         for item in track_list:
             item["playlist_title"] = playlist_title
+            item["entity_type"] = entity_type
 
         log.info("Scraped %d Spotify tracks from %s (%s)", len(track_list), entity_type, playlist_title)
         return track_list

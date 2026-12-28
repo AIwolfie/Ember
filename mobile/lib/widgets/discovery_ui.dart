@@ -77,10 +77,27 @@ class DiscoveryFilters extends StatelessWidget {
         child: Container(
           constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
           alignment: Alignment.center,
-          child: DecoratedBox(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOutCubic,
             decoration: BoxDecoration(
-              color: active ? color : Colors.white.withValues(alpha: 0.095),
+              color: active ? color : Colors.white.withValues(alpha: 0.08),
               borderRadius: BorderRadius.circular(24),
+              border: Border.all(
+                color: active
+                    ? color.withValues(alpha: 0.5)
+                    : Colors.white.withValues(alpha: 0.08),
+                width: 1,
+              ),
+              boxShadow: active
+                  ? [
+                      BoxShadow(
+                        color: color.withValues(alpha: 0.25),
+                        blurRadius: 12,
+                        offset: const Offset(0, 3),
+                      ),
+                    ]
+                  : null,
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 9),
@@ -238,15 +255,23 @@ class DiscoveryRow extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                    Text(title,
-                        maxLines: featured ? 2 : 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                            fontSize: featured ? 18 : 15,
-                            height: 1.25,
-                            fontWeight:
-                                featured ? FontWeight.w700 : FontWeight.w600,
-                            color: Colors.white)),
+                    BlocSelector<AudioBloc, AudioState, bool>(
+                      selector: (s) =>
+                          playable &&
+                          (track['videoId'] ?? '').isNotEmpty &&
+                          s.currentTrack?['videoId'] == track['videoId'],
+                      builder: (_, isCurrent) => Text(title,
+                          maxLines: featured ? 2 : 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontSize: featured ? 18 : 15,
+                              height: 1.25,
+                              fontWeight:
+                                  featured ? FontWeight.w700 : FontWeight.w600,
+                              color: isCurrent
+                                  ? YTColors.primary
+                                  : Colors.white)),
+                    ),
                     const SizedBox(height: 4),
                     Text(subtitle,
                         maxLines: featured ? 2 : 1,

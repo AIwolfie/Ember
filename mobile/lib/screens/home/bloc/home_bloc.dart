@@ -377,7 +377,10 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
         await recommender.initializeAffinities();
         if (gen != _requestGeneration) return;
         final metaResults = await Future.wait<dynamic>([
-          recommender.selectSmartSeeds(maxSeeds: 4),
+          recommender.selectSmartSeeds(
+            maxSeeds: 4,
+            rotate: event.forceRefresh,
+          ),
           DatabaseService.instance.getFavorites(),
         ]);
         if (gen != _requestGeneration) return;
@@ -414,6 +417,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
             gen: gen,
             preselectedSeeds: smartSeeds,
             previousPicks: previousPicks,
+            rotate: event.forceRefresh,
             onPreview: preview,
             deferArtists: (lookup, index) {
               pendingArtists = _FinishArtistShelf(lookup, index, gen);
@@ -599,6 +603,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
     required int gen,
     List<String>? preselectedSeeds,
     Set<String> previousPicks = const {},
+    bool rotate = false,
     void Function(List<Map<String, dynamic>>)? onPreview,
     void Function(_ArtistLookup, int)? deferArtists,
     bool skipRemoteMerge = false,
@@ -607,7 +612,8 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
     final db = DatabaseService.instance;
     final localMeta = await Future.wait<dynamic>([
       db.getPlayHistory(),
-      if (preselectedSeeds == null) recommender.selectSmartSeeds(maxSeeds: 4),
+      if (preselectedSeeds == null)
+        recommender.selectSmartSeeds(maxSeeds: 4, rotate: rotate),
     ]);
     if (gen != _requestGeneration) return null;
 
@@ -631,10 +637,11 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
         )
         .catchError((_) => <Map<String, String>>[]);
     final mixesFuture = recommender
-        .getDailyMixShelves(maxMixes: 3)
+        .getDailyMixShelves(maxMixes: 3, rotate: rotate)
         .catchError((_) => <Map<String, dynamic>>[]);
-    final inspiredFuture =
-        recommender.getInspiredByShelf(limit: 16).catchError((_) => null);
+    final inspiredFuture = recommender
+        .getInspiredByShelf(limit: 16, rotate: rotate)
+        .catchError((_) => null);
     final forgottenFuture = recommender
         .getForgottenFavoritesTracks(limit: 12)
         .catchError((_) => <Map<String, String>>[]);

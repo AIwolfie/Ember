@@ -59,6 +59,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   StreamSubscription<AudioDevicesChangedEvent>? _devicesChangedSub;
   Timer? _resumeSaveTimer;
   Timer? _stallWatchdogTimer;
+  bool _radioLoadingIndicator = false;
 
   AudioBloc({this.onTrackStarted, AudioPlayer? audioPlayer}) : super(const AudioState()) {
     // Instantiate AudioPlayer without attaching AndroidEqualizer in AudioPipeline;
@@ -87,7 +88,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       }
     });
 
-    _stallWatchdogTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+    _stallWatchdogTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       _checkPlaybackStall();
     });
 
@@ -178,7 +179,8 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       if (event.playerState.playing && player.playing) {
         _shouldBePlaying = true;
       } else if (wasPlaying && !player.playing &&
-          event.playerState.processingState == ProcessingState.ready) {
+          (event.playerState.processingState == ProcessingState.ready ||
+              event.playerState.processingState == ProcessingState.buffering)) {
         _shouldBePlaying = false;
       }
       _syncSessionClock();
@@ -278,6 +280,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       if (track['artworkUrl'] != null && track['artworkUrl']!.isNotEmpty) {
         _updatePalette(track['artworkUrl']!);
       }
+      unawaited(prepareTrack(track, speculative: true));
     }
   }
 
@@ -359,7 +362,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
 
     if ((proc == ProcessingState.buffering || proc == ProcessingState.loading) &&
         DateTime.now().difference(_lastPositionProgressAt) >
-            const Duration(seconds: 18)) {
+            const Duration(seconds: 8)) {
       _recoverCurrentTrack(forceRefresh: true);
     }
   }
@@ -376,13 +379,13 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       final savedPos =
           videoId != null ? (_lastKnownPositions[videoId] ?? player.position) : player.position;
 
-      if (videoId != null && (_trackRetryCounts[videoId] ?? 0) < 3) {
+      if (videoId != null && (_trackRetryCounts[videoId] ?? 0) < 2) {
         final attempt = (_trackRetryCounts[videoId] ?? 0) + 1;
         _trackRetryCounts[videoId] = attempt;
         if (forceRefresh) {
           await PythonService.invalidateStreamUrl(videoId);
         }
-        await Future.delayed(Duration(milliseconds: 600 * attempt));
+        await Future.delayed(Duration(milliseconds: 300 * attempt));
         if (!isClosed && gen == _queueGeneration && _shouldBePlaying && _currentQueueIndex() == currQueueIndex) {
           _lastPositionProgressAt = DateTime.now();
           add(
@@ -400,6 +403,10 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
 
       if (currQueueIndex + 1 < state.queue.length && !isClosed && gen == _queueGeneration && _shouldBePlaying && _currentQueueIndex() == currQueueIndex) {
         add(AudioPlayQueue(state.queue, startIndex: currQueueIndex + 1));
+      } else if (!isClosed && gen == _queueGeneration && _currentQueueIndex() == currQueueIndex) {
+        _shouldBePlaying = false;
+        _syncWakeLock();
+        await player.stop();
       }
     } finally {
       _isRecoveringError = false;
@@ -505,8 +512,9 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   // up with every native entry. The same song in a different playlist must
   // play the newly selected playlist's remaining tracks.
   bool _canReuseQueue(AudioPlayQueue event) {
+    final proc = player.processingState;
     if (event.isRecovery || !_sourceReady || state.isFetchingStream ||
-        player.processingState != ProcessingState.ready) {
+        (proc != ProcessingState.ready && proc != ProcessingState.buffering)) {
       return false;
     }
     final nativeIndex = event.startIndex - state.nativeIndexOffset;
@@ -610,7 +618,7 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
         _playlist = playlist;
         await Future.wait([
           player.setAudioSource(playlist, initialPosition: startPosition)
-              .timeout(const Duration(seconds: 18)),
+              .timeout(const Duration(seconds: 10)),
           session,
         ]);
       }
@@ -666,6 +674,8 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
       if (queueIndex < state.queue.length) {
         final track = state.queue[queueIndex];
         if (track['videoId'] == state.currentTrack?['videoId']) return;
+        _lastPositionProgressAt = DateTime.now();
+        _lastRecordedPosition = Duration.zero;
         _beginSessionTelemetry(track, source: 'autoplay');
 
         emit(
@@ -684,28 +694,99 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     }
   }
 
+  bool _canSeekNativeIndex(int targetIndex) {
+    final proc = player.processingState;
+    return _sourceReady &&
+        !state.isFetchingStream &&
+        (proc == ProcessingState.ready || proc == ProcessingState.buffering) &&
+        targetIndex >= state.nativeIndexOffset &&
+        targetIndex < (state.nativeIndexOffset + _playlist.length);
+  }
+
+  Future<void> _switchToQueueIndex(
+    int targetIndex,
+    List<Map<String, String>> activeQueue,
+    Emitter<AudioState> emit, {
+    required int gen,
+  }) async {
+    if (targetIndex < 0 || targetIndex >= activeQueue.length) return;
+    if (_canSeekNativeIndex(targetIndex)) {
+      final track = activeQueue[targetIndex];
+      final nativeIndex = targetIndex - state.nativeIndexOffset;
+      _trackRetryCounts.clear();
+      _lastPositionProgressAt = DateTime.now();
+      _lastRecordedPosition = Duration.zero;
+      _beginSessionTelemetry(track);
+      emit(
+        state
+            .copyWithNullified(dominantColor: true)
+            .copyWith(currentTrack: track, resumePositionMs: 0),
+      );
+      if ((track['artworkUrl'] ?? '').isNotEmpty) {
+        unawaited(_updatePalette(track['artworkUrl']!));
+      }
+      unawaited(_preloadNext(targetIndex + 1));
+      try {
+        await Future.wait([
+          player
+              .seek(Duration.zero, index: nativeIndex)
+              .timeout(const Duration(seconds: 4)),
+          _ensureAudioSessionActive(),
+        ]);
+        if (!isClosed &&
+            gen == _queueGeneration &&
+            _shouldBePlaying &&
+            player.processingState != ProcessingState.loading &&
+            player.processingState != ProcessingState.idle) {
+          if (!player.playing) unawaited(player.play());
+          return;
+        }
+      } catch (e) {
+        debugPrint('Native seek switch failed, rebuilding source: $e');
+      }
+    }
+    if (!isClosed && gen == _queueGeneration && _shouldBePlaying) {
+      add(AudioPlayQueue(activeQueue, startIndex: targetIndex));
+    }
+  }
+
   Future<void> _onSeekToNext(
     AudioSeekToNext event,
     Emitter<AudioState> emit,
   ) async {
+    if (state.queue.isEmpty) return;
     _shouldBePlaying = true;
     _lastPositionProgressAt = DateTime.now();
     _syncWakeLock();
     final gen = _queueGeneration;
-    if (_sourceReady && player.hasNext) {
-      await player.seekToNext();
-      if (!player.playing && !isClosed && gen == _queueGeneration && _shouldBePlaying) {
-        unawaited(player.play());
-      }
-      return;
-    }
-    final nextQueueIndex = _currentQueueIndex() + 1;
+    final currIdx = _currentQueueIndex();
+    var nextQueueIndex = currIdx + 1;
     var activeQueue = state.queue;
+
     if (nextQueueIndex >= activeQueue.length) {
-      activeQueue = await _checkAndLoadRadio(baseQueue: activeQueue);
+      if (state.loopMode == LoopMode.all && activeQueue.isNotEmpty) {
+        nextQueueIndex = 0;
+      } else {
+        _radioLoadingIndicator = true;
+        emit(state.copyWith(isFetchingStream: true));
+        activeQueue = await _checkAndLoadRadio(baseQueue: activeQueue);
+        if (isClosed || gen != _queueGeneration) return;
+        _radioLoadingIndicator = false;
+        if (nextQueueIndex >= activeQueue.length || !_shouldBePlaying) {
+          emit(state.copyWith(isFetchingStream: false));
+          return;
+        }
+        emit(state.copyWith(isFetchingStream: false));
+      }
     }
-    if (nextQueueIndex < activeQueue.length && !isClosed && gen == _queueGeneration && _shouldBePlaying) {
-      add(AudioPlayQueue(activeQueue, startIndex: nextQueueIndex));
+    if (nextQueueIndex < activeQueue.length &&
+        !isClosed &&
+        gen == _queueGeneration &&
+        _shouldBePlaying) {
+      await _switchToQueueIndex(nextQueueIndex, activeQueue, emit, gen: gen);
+    } else if (_radioLoadingIndicator) {
+      _radioLoadingIndicator = false;
+      emit(state.copyWith(isFetchingStream: false));
     }
   }
 
@@ -713,20 +794,32 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     AudioSeekToPrevious event,
     Emitter<AudioState> emit,
   ) async {
+    if (state.queue.isEmpty) return;
     _shouldBePlaying = true;
     _lastPositionProgressAt = DateTime.now();
     _syncWakeLock();
     final gen = _queueGeneration;
-    if (_sourceReady && player.hasPrevious) {
-      await player.seekToPrevious();
+    final currIdx = _currentQueueIndex();
+
+    if (_sourceReady &&
+        player.processingState != ProcessingState.loading &&
+        player.processingState != ProcessingState.idle &&
+        player.position > const Duration(seconds: 3)) {
+      await player.seek(Duration.zero);
       if (!player.playing && !isClosed && gen == _queueGeneration && _shouldBePlaying) {
         unawaited(player.play());
       }
-    } else if (state.nativeIndexOffset > 0) {
-      add(
-        AudioPlayQueue(state.queue, startIndex: state.nativeIndexOffset - 1),
-      );
-    } else if (player.position > const Duration(seconds: 2)) {
+      return;
+    }
+
+    if (currIdx > 0) {
+      await _switchToQueueIndex(currIdx - 1, state.queue, emit, gen: gen);
+    } else if (state.loopMode == LoopMode.all && state.queue.length > 1) {
+      await _switchToQueueIndex(state.queue.length - 1, state.queue, emit, gen: gen);
+    } else if (_sourceReady &&
+        player.processingState != ProcessingState.loading &&
+        player.processingState != ProcessingState.idle &&
+        player.position > const Duration(seconds: 1)) {
       await player.seek(Duration.zero);
     }
   }
@@ -737,14 +830,15 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
   ) async {
     final targetIndex = event.targetIndex;
     if (targetIndex < 0 || targetIndex >= state.queue.length) return;
-
-    if (_sourceReady && targetIndex >= state.nativeIndexOffset &&
-        targetIndex < (state.nativeIndexOffset + _playlist.length)) {
-      final nativeIndex = targetIndex - state.nativeIndexOffset;
-      await player.seek(Duration.zero, index: nativeIndex);
-    } else {
-      add(AudioPlayQueue(state.queue, startIndex: targetIndex));
-    }
+    _shouldBePlaying = true;
+    _lastPositionProgressAt = DateTime.now();
+    _syncWakeLock();
+    await _switchToQueueIndex(
+      targetIndex,
+      state.queue,
+      emit,
+      gen: _queueGeneration,
+    );
   }
 
   Future<void> _onPlayNext(
@@ -1039,9 +1133,15 @@ class AudioBloc extends Bloc<AudioEvent, AudioState> {
     if (seedId.isEmpty) return queue;
     final enjoyedId = _lastEnjoyedTrack?['videoId'] ?? '';
     final activeIds = queue.map((t) => t['videoId'] ?? '').toSet();
+    final sameVibeAnchor = enjoyedId.isNotEmpty &&
+        enjoyedId != seedId &&
+        RecommenderService.instance.sharesArtistOrCluster(
+          seed['artist'],
+          _lastEnjoyedTrack?['artist'],
+        );
     try {
       final tracks = await RecommenderService.instance.getRecommendations(
-        [seedId, if (enjoyedId.isNotEmpty && enjoyedId != seedId) enjoyedId],
+        [seedId, if (sameVibeAnchor) enjoyedId],
         currentArtist: seed['artist'],
         seedTitle: seed['title'],
         excludeIds: activeIds,

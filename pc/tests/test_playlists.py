@@ -133,3 +133,55 @@ def test_importer_title_extraction_youtube():
         assert songs[0].title == "Midnight Rain"
         assert songs[0].artist == "Chill Artist"
         assert songs[0].duration == "3:45"
+
+
+def test_import_playlist_handles_single_youtube_and_spotify_songs():
+    cat = CatalogSource()
+    cat.api = MagicMock()
+    cat.api.get_watch_playlist.return_value = {
+        "tracks": [
+            {
+                "videoId": "dQw4w9WgXcQ",
+                "title": "Never Gonna Give You Up",
+                "artists": [{"name": "Rick Astley"}],
+                "length": "3:34",
+                "thumbnails": [{"url": "https://img.example/thumb.jpg", "width": 500, "height": 500}],
+            }
+        ]
+    }
+    res = cat.import_playlist("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVMdQw4w9WgXcQ")
+    assert res["kind"] == "single"
+    assert len(res["tracks"]) == 1
+    assert res["tracks"][0].video_id == "dQw4w9WgXcQ"
+    cat.api.get_playlist.assert_not_called()
+
+    cat.api.get_playlist.return_value = {
+        "title": "My Playlist",
+        "tracks": [
+            {"videoId": "s1", "title": "Song 1", "artists": [{"name": "Artist 1"}]},
+            {"videoId": "s2", "title": "Song 2", "artists": [{"name": "Artist 2"}]},
+        ],
+    }
+    pl_res = cat.import_playlist("https://music.youtube.com/playlist?list=PL12345")
+    assert pl_res["kind"] == "playlist"
+    assert pl_res["title"] == "My Playlist"
+    assert len(pl_res["tracks"]) == 2
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.text = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        '{"props":{"pageProps":{"state":{"data":{"entity":{'
+        '"name":"Single Hit","artists":[{"name":"Singer One"}]'
+        '}}}}}}'
+        '</script>'
+    )
+    with patch("requests.get", return_value=mock_resp):
+        cat.api.search.return_value = [
+            {"videoId": "yt_single_1", "title": "Single Hit", "artists": [{"name": "Singer One"}]}
+        ]
+        sp_res = cat.import_playlist("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc")
+        assert sp_res["kind"] == "single"
+        assert len(sp_res["tracks"]) == 1
+        assert sp_res["tracks"][0].video_id == "yt_single_1"
+

@@ -41,6 +41,13 @@ class StorageToggleFavorite extends StorageEvent {
   List<Object?> get props => [track];
 }
 
+class StorageAddFavorite extends StorageEvent {
+  final Map<String, String> track;
+  const StorageAddFavorite(this.track);
+  @override
+  List<Object?> get props => [track];
+}
+
 class StorageCreatePlaylist extends StorageEvent {
   final String name;
   const StorageCreatePlaylist(this.name);

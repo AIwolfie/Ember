@@ -5,9 +5,14 @@ Small helpers with no dependencies on the rest of the package.
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFontMetrics
-from PyQt6.QtWidgets import QLabel
+try:
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QFontMetrics
+    from PyQt6.QtWidgets import QLabel
+except ImportError:
+    Qt = None  # type: ignore[assignment]
+    QFontMetrics = None  # type: ignore[assignment]
+    QLabel = object  # type: ignore[assignment,misc]
 
 
 def clock(ms: int) -> str:
@@ -22,6 +27,8 @@ def clock(ms: int) -> str:
 
 def elide_into(label: QLabel, text: str, width: int) -> None:
     """Write text into a fixed-width label, ellipsised to fit, tooltip full value."""
+    if QFontMetrics is None or Qt is None:
+        return
     label.ensurePolished()
     metrics = QFontMetrics(label.font())
     label.setText(metrics.elidedText(text or "", Qt.TextElideMode.ElideRight, max(24, width)))
