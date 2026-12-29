@@ -65,7 +65,7 @@ class AboutScreen extends StatelessWidget {
                     left: 24.0,
                     right: 24.0,
                     top: 16.0,
-                    bottom: MediaQuery.of(context).padding.bottom + 72.0,
+                    bottom: MediaQuery.of(context).padding.bottom + 152.0,
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -180,7 +180,7 @@ class AboutScreen extends StatelessWidget {
             FutureBuilder<PackageInfo>(
                 future: PackageInfo.fromPlatform(),
                 builder: (context, snapshot) {
-                  final version = snapshot.hasData ? "v${snapshot.data!.version}" : "v1.0.5";
+                  final version = snapshot.hasData ? "v${snapshot.data!.version}" : "v1.0.7";
                   return Container(
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                     decoration: BoxDecoration(

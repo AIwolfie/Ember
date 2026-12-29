@@ -1,23 +1,21 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
-import 'package:ember_flutter/blocs/audio/audio_state.dart';
 import 'package:ember_flutter/blocs/storage/storage_bloc.dart';
 import 'package:ember_flutter/blocs/storage/storage_event.dart';
 import 'package:ember_flutter/screens/about/about_screen.dart';
 import 'package:ember_flutter/screens/download/bloc/download_bloc.dart';
 import 'package:ember_flutter/screens/home/bloc/home_bloc.dart';
 import 'package:ember_flutter/screens/home/bloc/home_event.dart';
-import 'package:ember_flutter/screens/home/bloc/home_state.dart';
 import 'package:ember_flutter/screens/home/home_screen.dart';
 import 'package:ember_flutter/screens/library/library_screen.dart';
 import 'package:ember_flutter/screens/onboarding/onboarding_screen.dart';
 import 'package:ember_flutter/screens/search/search_screen.dart';
-import 'package:ember_flutter/screens/settings/settings_screen.dart';
 import 'package:ember_flutter/services/database_service.dart';
 import 'package:ember_flutter/services/update_service.dart';
 import 'package:ember_flutter/theme.dart';
@@ -112,28 +110,111 @@ class MainLayout extends StatefulWidget {
 class _MainLayoutState extends State<MainLayout> {
   int _currentIndex = 0;
   final _searchFocus = FocusNode();
-  final _visited = {0};
+  final _pageController = PageController(initialPage: 0);
+  final _visited = <int>{0};
+  bool _pendingSearchFocus = false;
+
   late final _tabs = <Widget>[
-    const HomeScreen(),
+    HomeScreen(onSearchTap: () => _selectTab(1, focusSearch: true)),
     SearchScreen(focusNode: _searchFocus),
     const LibraryScreen(),
     const AboutScreen(),
   ];
 
-  void _selectTab(int index) {
+  static const _navItems = <({String label, IconData icon, IconData activeIcon})>[
+    (
+      label: 'Home',
+      icon: Icons.home_outlined,
+      activeIcon: Icons.home_rounded,
+    ),
+    (
+      label: 'Search',
+      icon: Icons.search_outlined,
+      activeIcon: Icons.search_rounded,
+    ),
+    (
+      label: 'Library',
+      icon: Icons.library_music_outlined,
+      activeIcon: Icons.library_music_rounded,
+    ),
+    (
+      label: 'About',
+      icon: Icons.info_outline_rounded,
+      activeIcon: Icons.info_rounded,
+    ),
+  ];
+
+  void _onPageChanged(int index) {
     if (index == 0 && _currentIndex != 0) {
       context.read<HomeBloc>().add(const HomeSoftRefreshRequested());
     }
-    if (index != _currentIndex) {
+    if (index != _currentIndex || !_visited.contains(index)) {
       setState(() {
         _visited.add(index);
         _currentIndex = index;
       });
     }
-    if (index == 1) {
-      _searchFocus.requestFocus();
-    } else {
+    if (index == 1 && _pendingSearchFocus) {
+      _pendingSearchFocus = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _currentIndex == 1) {
+          _searchFocus.requestFocus();
+        }
+      });
+    } else if (index != 1) {
+      _pendingSearchFocus = false;
       _searchFocus.unfocus();
+    }
+  }
+
+  void _selectTab(int index, {bool focusSearch = false}) {
+    if (index < 0 || index >= _tabs.length) return;
+    HapticFeedback.selectionClick();
+    final start = math.min(_currentIndex, index);
+    final end = math.max(_currentIndex, index);
+    setState(() {
+      for (var i = start; i <= end; i++) {
+        _visited.add(i);
+      }
+    });
+
+    if (index == 0 && _currentIndex != 0) {
+      context.read<HomeBloc>().add(const HomeSoftRefreshRequested());
+    }
+
+    _pendingSearchFocus = index == 1 && focusSearch;
+    if (index != 1) {
+      _searchFocus.unfocus();
+    }
+
+    if (index == _currentIndex) {
+      if (index == 1 && focusSearch) {
+        _searchFocus.requestFocus();
+      }
+      return;
+    }
+
+    final distance = (index - _currentIndex).abs();
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    if (_pageController.hasClients) {
+      if (reduceMotion) {
+        _pageController.jumpToPage(index);
+      } else {
+        _pageController.animateToPage(
+          index,
+          duration: Duration(milliseconds: 280 + (distance * 60)),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    }
+
+    if (index == 1 && focusSearch) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _currentIndex == 1 && _searchFocus.canRequestFocus) {
+          _pendingSearchFocus = false;
+          _searchFocus.requestFocus();
+        }
+      });
     }
   }
 
@@ -144,10 +225,7 @@ class _MainLayoutState extends State<MainLayout> {
     FocusManager.instance.primaryFocus?.unfocus();
 
     if (_currentIndex != 0) {
-      context.read<HomeBloc>().add(const HomeSoftRefreshRequested());
-      setState(() {
-        _currentIndex = 0;
-      });
+      _selectTab(0);
       return;
     }
 
@@ -308,6 +386,7 @@ class _MainLayoutState extends State<MainLayout> {
 
   @override
   void dispose() {
+    _pageController.dispose();
     _searchFocus.dispose();
     _updateSub?.cancel();
     super.dispose();
@@ -315,200 +394,298 @@ class _MainLayoutState extends State<MainLayout> {
 
   @override
   Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
     return BlocBuilder<ThemeCubit, EmberThemeOption>(
-        builder: (context, themeOption) {
-      return PopScope(
-        canPop: false,
-        onPopInvokedWithResult: (didPop, result) {
-          if (didPop) return;
-          _handleBackPressed();
-        },
-        child: Scaffold(
-        backgroundColor: YTColors.background,
-        extendBody: true,
-        body: Stack(
-          children: [
-            if (_currentIndex == 0) // Only on home screen
-              BlocSelector<AudioBloc, AudioState, Color?>(
-                selector: (state) => state.dominantColor,
-                builder: (context, dominantColor) {
-                  final topColor = dominantColor ?? const Color(0xFF6B1B1B);
-                  return Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    height: 400,
-                    child: AnimatedContainer(
-                      duration: const Duration(seconds: 1),
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [
-                            topColor.withValues(alpha: 0.3),
-                            YTColors.background,
-                          ],
-                          stops: const [0.0, 1.0],
-                        ),
-                      ),
-                    ),
-                  );
-                },
+      builder: (context, themeOption) {
+        return PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, result) {
+            if (didPop) return;
+            _handleBackPressed();
+          },
+          child: Scaffold(
+            backgroundColor: YTColors.background,
+            extendBody: true,
+            body: PageView.builder(
+              controller: _pageController,
+              itemCount: _tabs.length,
+              onPageChanged: _onPageChanged,
+              physics: const BouncingScrollPhysics(
+                parent: AlwaysScrollableScrollPhysics(),
               ),
-            NestedScrollView(
-              physics: const ClampingScrollPhysics(),
-              headerSliverBuilder:
-                  (BuildContext context, bool innerBoxIsScrolled) {
-                return [
-                  if (_currentIndex ==
-                      0) // Only show top bar on home screen
-                    SliverAppBar(
-                      floating: true,
-                      snap: true,
-                      backgroundColor:
-                          Colors.transparent, // transparent for gradient
-                      surfaceTintColor: Colors.transparent,
-                      title: Row(
-                        children: [
-                          const Icon(
-                            Icons.whatshot,
-                            color: Colors.orangeAccent,
-                            size: 32,
-                          ),
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
-                              'Ember',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .displayMedium
-                                  ?.copyWith(
-                                    fontWeight: FontWeight.bold,
-                                    letterSpacing: 1.2,
-                                  ),
-                            ),
-                          ),
-                        ],
+              itemBuilder: (context, index) {
+                final child = _visited.contains(index) || index == _currentIndex
+                    ? _KeepAliveTab(child: _tabs[index])
+                    : const SizedBox.shrink();
+
+                if (reduceMotion) return child;
+
+                return AnimatedBuilder(
+                  animation: _pageController,
+                  child: child,
+                  builder: (context, pageChild) {
+                    final page = (_pageController.hasClients &&
+                            _pageController.position.hasContentDimensions)
+                        ? (_pageController.page ?? _currentIndex.toDouble())
+                        : _currentIndex.toDouble();
+                    final delta = (page - index).abs().clamp(0.0, 1.0);
+                    final scale = 1.0 - (delta * 0.045);
+                    final opacity = 1.0 - (delta * 0.34);
+
+                    return RepaintBoundary(
+                      child: Opacity(
+                        opacity: opacity,
+                        child: Transform.scale(
+                          scale: scale,
+                          child: pageChild,
+                        ),
                       ),
-                      actions: [
-                        BlocSelector<HomeBloc, HomeState, bool>(
-                          selector: (s) => s is HomeLoaded && s.isRefreshing,
-                          builder: (context, isRefreshing) {
-                            return IconButton(
-                              icon: isRefreshing
-                                  ? SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: YTColors.primary,
-                                      ),
-                                    )
-                                  : const Icon(
-                                      Icons.refresh_rounded,
-                                      color: Colors.white70,
-                                    ),
-                              tooltip: 'Refresh',
-                              onPressed: isRefreshing
-                                  ? null
-                                  : () {
-                                      HapticFeedback.lightImpact();
-                                      final homeState =
-                                          context.read<HomeBloc>().state;
-                                      final activeMood = switch (homeState) {
-                                        HomeLoaded() => homeState.activeMood,
-                                        HomeAILoading() => homeState.targetMood,
-                                        HomeError() => homeState.mood,
-                                        _ => null,
-                                      };
-                                      context.read<HomeBloc>().add(
-                                            HomeLoadRequested(
-                                              forceRefresh: true,
-                                              mood: activeMood,
-                                            ),
-                                          );
-                                    },
-                            );
-                          },
-                        ),
-                        IconButton(
-                          icon: const Icon(
-                            Icons.search_rounded,
-                            color: Colors.white,
-                          ),
-                          tooltip: 'Search',
-                          onPressed: () => _selectTab(1),
-                        ),
-                        IconButton(
-                          icon: const Icon(
-                            Icons.settings_outlined,
-                            color: Colors.white70,
-                          ),
-                          tooltip: 'Settings',
-                          onPressed: () => showSettingsSheet(context),
-                        ),
-                        const SizedBox(width: 8),
-                      ],
-                    ),
-                ];
+                    );
+                  },
+                );
               },
-              body: IndexedStack(
-                index: _currentIndex,
-                children: [
-                  for (var i = 0; i < _tabs.length; i++)
-                    TickerMode(
-                      enabled: i == _currentIndex,
-                      child: _visited.contains(i) ? _tabs[i] : const SizedBox.shrink(),
-                    ),
-                ],
-              ),
             ),
-          ],
-        ),
-        bottomNavigationBar: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const MiniPlayer(),
-            ClipRect(
-              child: BackdropFilter(
-                filter: ImageFilter.blur(sigmaX: 16.0, sigmaY: 16.0),
-                child: BottomNavigationBar(
-                  backgroundColor: YTColors.surface.withValues(alpha: 0.85),
-                  elevation: 0,
-                  type: BottomNavigationBarType.fixed,
+            bottomNavigationBar: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const MiniPlayer(floating: true),
+                _GlassBottomNavBar(
+                  controller: _pageController,
                   currentIndex: _currentIndex,
-                  onTap: _selectTab,
-                  items: const [
-                    BottomNavigationBarItem(
-                      icon: Icon(Icons.home_outlined),
-                      activeIcon: Icon(Icons.home_rounded),
-                      label: 'Home',
-                    ),
-                    BottomNavigationBarItem(
-                      icon: Icon(Icons.search_outlined),
-                      activeIcon: Icon(Icons.search_rounded),
-                      label: 'Search',
-                    ),
-                    BottomNavigationBarItem(
-                      icon: Icon(Icons.library_music_outlined),
-                      activeIcon: Icon(Icons.library_music_rounded),
-                      label: 'Library',
-                    ),
-                    BottomNavigationBarItem(
-                      icon: Icon(Icons.info_outline_rounded),
-                      activeIcon: Icon(Icons.info_rounded),
-                      label: 'About',
-                    ),
-                  ],
+                  items: _navItems,
+                  onTap: (index) => _selectTab(index, focusSearch: index == 1),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _KeepAliveTab extends StatefulWidget {
+  const _KeepAliveTab({required this.child});
+  final Widget child;
+
+  @override
+  State<_KeepAliveTab> createState() => _KeepAliveTabState();
+}
+
+class _KeepAliveTabState extends State<_KeepAliveTab>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
+  }
+}
+
+class _GlassBottomNavBar extends StatelessWidget {
+  const _GlassBottomNavBar({
+    required this.controller,
+    required this.currentIndex,
+    required this.items,
+    required this.onTap,
+  });
+
+  final PageController controller;
+  final int currentIndex;
+  final List<({String label, IconData icon, IconData activeIcon})> items;
+  final ValueChanged<int> onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    const barRadius = 28.0;
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        16,
+        0,
+        16,
+        math.max(10.0, bottomInset + 6.0),
+      ),
+      child: RepaintBoundary(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(barRadius),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.48),
+                blurRadius: 24,
+                offset: const Offset(0, 10),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(barRadius),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 24.0, sigmaY: 24.0),
+              child: Container(
+                height: 66,
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(barRadius),
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.white.withValues(alpha: 0.13),
+                      YTColors.surface.withValues(alpha: 0.78),
+                    ],
+                  ),
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.16),
+                    width: 1.0,
+                  ),
+                ),
+                child: AnimatedBuilder(
+                  animation: controller,
+                  builder: (context, _) {
+                    final page = (controller.hasClients &&
+                            controller.position.hasContentDimensions)
+                        ? (controller.page ?? currentIndex.toDouble())
+                            .clamp(0.0, (items.length - 1).toDouble())
+                        : currentIndex.toDouble();
+
+                    return LayoutBuilder(
+                      builder: (context, constraints) {
+                        final tabWidth = constraints.maxWidth / items.length;
+                        final indicatorLeft = page * tabWidth;
+
+                        return Stack(
+                          children: [
+                            // Smooth sliding glass pill synced to swipe & tap transitions
+                            Positioned(
+                              left: indicatorLeft,
+                              top: 0,
+                              bottom: 0,
+                              width: tabWidth,
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(22),
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topLeft,
+                                    end: Alignment.bottomRight,
+                                    colors: [
+                                      YTColors.primary.withValues(alpha: 0.24),
+                                      YTColors.accent.withValues(alpha: 0.10),
+                                    ],
+                                  ),
+                                  border: Border.all(
+                                    color:
+                                        YTColors.primary.withValues(alpha: 0.36),
+                                    width: 1.0,
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: YTColors.primary
+                                          .withValues(alpha: 0.16),
+                                      blurRadius: 12,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+
+                            Row(
+                              children: List.generate(items.length, (i) {
+                                final item = items[i];
+                                final proximity =
+                                    (1.0 - (page - i).abs()).clamp(0.0, 1.0);
+                                final isSelected = currentIndex == i;
+                                final color = Color.lerp(
+                                  Colors.white60,
+                                  YTColors.primary,
+                                  proximity,
+                                )!;
+                                final iconScale = reduceMotion
+                                    ? 1.0
+                                    : (1.0 + 0.12 * proximity);
+                                final lift = reduceMotion ? 0.0 : -1.5 * proximity;
+
+                                return Expanded(
+                                  child: Semantics(
+                                    button: true,
+                                    selected: isSelected,
+                                    label: item.label,
+                                    child: Tooltip(
+                                      message: item.label,
+                                      child: Material(
+                                        color: Colors.transparent,
+                                        child: InkWell(
+                                          borderRadius:
+                                              BorderRadius.circular(22),
+                                          splashColor: YTColors.primary
+                                              .withValues(alpha: 0.14),
+                                          highlightColor: Colors.white
+                                              .withValues(alpha: 0.06),
+                                          onTap: () => onTap(i),
+                                          child: Container(
+                                            constraints: const BoxConstraints(
+                                              minHeight: 48,
+                                            ),
+                                            alignment: Alignment.center,
+                                            child: Transform.translate(
+                                              offset: Offset(0, lift),
+                                              child: Column(
+                                                mainAxisSize: MainAxisSize.min,
+                                                mainAxisAlignment:
+                                                    MainAxisAlignment.center,
+                                                children: [
+                                                  Transform.scale(
+                                                    scale: iconScale,
+                                                    child: Icon(
+                                                      proximity >= 0.5
+                                                          ? item.activeIcon
+                                                          : item.icon,
+                                                      size: 22,
+                                                      color: color,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 2),
+                                                  Text(
+                                                    item.label,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      color: color,
+                                                      fontSize: 11,
+                                                      fontWeight:
+                                                          proximity >= 0.5
+                                                              ? FontWeight.w700
+                                                              : FontWeight.w500,
+                                                      letterSpacing: 0.1,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }),
+                            ),
+                          ],
+                        );
+                      },
+                    );
+                  },
                 ),
               ),
             ),
-          ],
+          ),
         ),
       ),
-      );
-    });
+    );
   }
 }

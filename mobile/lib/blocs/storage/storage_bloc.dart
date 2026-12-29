@@ -16,6 +16,7 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     on<StorageAddPlayHistory>(_onAddPlayHistory);
     on<StorageClearPlayHistory>(_onClearPlayHistory);
     on<StorageToggleFavorite>(_onToggleFavorite);
+    on<StorageAddFavorite>(_onAddFavorite);
     on<StorageCreatePlaylist>(_onCreatePlaylist);
     on<StorageImportPlaylist>(_onImportPlaylist);
     on<StorageAddToPlaylist>(_onAddToPlaylist);
@@ -106,6 +107,17 @@ class StorageBloc extends Bloc<StorageEvent, StorageState> {
     await _db.toggleFavorite(event.track);
     final fav = await _db.getFavorites();
     await RecommenderService.instance.onTrackFavorited(event.track, !wasFav);
+    emit(state.copyWith(favorites: fav));
+  }
+
+  Future<void> _onAddFavorite(
+    StorageAddFavorite event,
+    Emitter<StorageState> emit,
+  ) async {
+    final added = await _db.addFavorite(event.track);
+    if (!added) return;
+    final fav = await _db.getFavorites();
+    await RecommenderService.instance.onTrackFavorited(event.track, true);
     emit(state.copyWith(favorites: fav));
   }
 

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../../blocs/audio/audio_bloc.dart';
+import '../../blocs/audio/audio_state.dart';
 import '../../theme.dart';
 import '../../widgets/discovery_ui.dart';
 import '../../widgets/shared_ui.dart';
@@ -46,7 +47,7 @@ class HomeShelf extends StatelessWidget {
 
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Padding(
-        padding: const EdgeInsets.fromLTRB(16, 18, 12, 8),
+        padding: const EdgeInsets.fromLTRB(16, 22, 12, 10),
         child: Row(children: [
           Expanded(
               child: Column(
@@ -58,10 +59,10 @@ class HomeShelf extends StatelessWidget {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                            fontSize: isMood ? 26 : 22,
+                            fontSize: isMood ? 26 : 21,
                             fontWeight: FontWeight.w800,
                             color: isMood ? accent : Colors.white,
-                            letterSpacing: -.65,
+                            letterSpacing: -.6,
                             height: 1.24))),
                 if (subtitle.isNotEmpty)
                   Padding(
@@ -78,12 +79,24 @@ class HomeShelf extends StatelessWidget {
               tooltip: 'Play all · $title',
               style: IconButton.styleFrom(minimumSize: const Size.square(48)),
               onPressed: () => SharedUI.playFromList(context, queue, 0),
-              icon: CircleAvatar(
-                  radius: isMood ? 21 : 16,
-                  backgroundColor:
-                      isMood ? accent : Colors.white.withValues(alpha: .12),
-                  child: Icon(Icons.play_arrow_rounded,
-                      color: isMood ? Colors.black : Colors.white, size: 23)),
+              icon: Container(
+                width: isMood ? 42 : 34,
+                height: isMood ? 42 : 34,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: isMood
+                      ? accent
+                      : Colors.white.withValues(alpha: .10),
+                  border: isMood
+                      ? null
+                      : Border.all(
+                          color: Colors.white.withValues(alpha: .14),
+                          width: 1,
+                        ),
+                ),
+                child: Icon(Icons.play_arrow_rounded,
+                    color: isMood ? Colors.black : Colors.white, size: 22),
+              ),
             ),
         ]),
       ),
@@ -215,44 +228,69 @@ class _Replay extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: Colors.white.withValues(alpha: .09),
-      borderRadius: BorderRadius.circular(11),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        onTapDown: canPlay(track)
-            ? (_) => context.read<AudioBloc>().prepareTrack(track)
-            : null,
-        onLongPress: canPlay(track)
-            ? () => SharedUI.showTrackOptions(context, track)
-            : null,
-        child: Row(children: [
-          DiscoveryCover(track, size: 56, radius: 0),
-          const SizedBox(width: 10),
-          Expanded(
-              child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                Text(track['title'] ?? 'Untitled',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        height: 1.25)),
-                const SizedBox(height: 3),
-                Text(track['artist'] ?? '',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        color: Colors.white70, fontSize: 12, height: 1.3)),
-              ])),
-          const SizedBox(width: 8),
-        ]),
-      ),
+    final id = track['videoId'] ?? '';
+    return BlocSelector<AudioBloc, AudioState, bool>(
+      selector: (s) => id.isNotEmpty && s.currentTrack?['videoId'] == id,
+      builder: (context, isCurrent) {
+        return Material(
+          color: Colors.transparent,
+          child: Ink(
+            decoration: BoxDecoration(
+              color: isCurrent
+                  ? YTColors.primary.withValues(alpha: .14)
+                  : Colors.white.withValues(alpha: .075),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: isCurrent
+                    ? YTColors.primary.withValues(alpha: .5)
+                    : Colors.white.withValues(alpha: .07),
+                width: 1,
+              ),
+            ),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: onTap,
+              onTapDown: canPlay(track)
+                  ? (_) => context.read<AudioBloc>().prepareTrack(track)
+                  : null,
+              onLongPress: canPlay(track)
+                  ? () => SharedUI.showTrackOptions(context, track)
+                  : null,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                child: Row(children: [
+                  DiscoveryCover(track, size: 48, radius: 8),
+                  const SizedBox(width: 10),
+                  Expanded(
+                      child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                        Text(track['title'] ?? 'Untitled',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                color:
+                                    isCurrent ? YTColors.primary : Colors.white,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                height: 1.25)),
+                        const SizedBox(height: 2),
+                        Text(track['artist'] ?? '',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 12,
+                                height: 1.3)),
+                      ])),
+                  const SizedBox(width: 4),
+                ]),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -356,14 +394,24 @@ class _MixCarousel extends StatelessWidget {
                 width: width,
                 child: InkWell(
                   onTap: () => SharedUI.playFromList(context, tracks, 0),
+                  onTapDown: (_) =>
+                      context.read<AudioBloc>().prepareTrack(tracks.first),
                   borderRadius: BorderRadius.circular(16),
                   child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        ClipRRect(
+                        DecoratedBox(
+                          decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(16),
-                            child: SizedBox.square(
-                                dimension: width,
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: .10),
+                              width: 1,
+                            ),
+                          ),
+                          child: ClipRRect(
+                              borderRadius: BorderRadius.circular(16),
+                              child: SizedBox.square(
+                                  dimension: width,
                                 child: Stack(fit: StackFit.expand, children: [
                                   Column(children: [
                                     for (var row = 0; row < 2; row++)
@@ -413,6 +461,7 @@ class _MixCarousel extends StatelessWidget {
                                                 semanticLabel: 'Play mix')),
                                       ])),
                                 ]))),
+                        ),
                         const SizedBox(height: 9),
                         Text(mix['subtitle'] ?? '',
                             maxLines: 2,

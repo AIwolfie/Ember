@@ -816,4 +816,34 @@ void main() {
     expect(DatabaseService.skippedEarly(5000, 12000), isFalse);
     expect(DatabaseService.skippedEarly(20000, 180000), isFalse);
   });
+
+  test(
+      'next and previous never drop silently during ProcessingState.loading and switch optimistically',
+      () async {
+    final queue = [song('first'), song('second'), song('third')];
+    audio.add(AudioPlayQueue(queue));
+    await flush();
+    expect(player.played, ['first']);
+
+    // Simulate ExoPlayer stuck in ProcessingState.loading on current item
+    player.processingState = ProcessingState.loading;
+    audio.add(AudioSeekToNext());
+    await flush();
+    expect(audio.state.currentTrack?['videoId'], 'second');
+    expect(player.played.last, 'second');
+
+    // Now buffered & ready: optimistic switch seeks directly inside playlist
+    player.processingState = ProcessingState.ready;
+    audio.add(AudioSeekToNext());
+    await flush();
+    expect(audio.state.currentTrack?['videoId'], 'third');
+    expect(player.seeks, isNotEmpty);
+
+    // Jump while loading falls back cleanly to AudioPlayQueue
+    player.processingState = ProcessingState.loading;
+    audio.add(const AudioJumpToQueueIndex(0));
+    await flush();
+    expect(audio.state.currentTrack?['videoId'], 'first');
+    expect(player.played.last, 'first');
+  });
 }

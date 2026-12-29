@@ -7,7 +7,6 @@ import 'package:ember_flutter/blocs/storage/storage_event.dart';
 import 'package:ember_flutter/blocs/storage/storage_state.dart';
 import 'package:ember_flutter/screens/favorites/favorites_screen.dart';
 import 'package:ember_flutter/screens/history/history_screen.dart';
-import 'package:ember_flutter/services/database_service.dart';
 import 'package:ember_flutter/services/python_service.dart';
 import 'package:ember_flutter/theme.dart';
 import 'package:ember_flutter/utils/result.dart';
@@ -44,120 +43,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   void _showImportPlaylistDialog(BuildContext context) {
-    final TextEditingController urlController = TextEditingController();
-    bool isImporting = false;
-    showDialog(
+    final storageBloc = context.read<StorageBloc>();
+    final messenger = ScaffoldMessenger.of(context);
+    showDialog<void>(
       context: context,
-      builder: (context) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return AlertDialog(
-              backgroundColor: YTColors.surface,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(16),
-              ),
-              title: const Text('Import Playlist', style: TextStyle(color: Colors.white)),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text(
-                    'Paste a YouTube or Spotify playlist link to import its tracks into Ember.',
-                    style: TextStyle(color: YTColors.secondary, fontSize: 13),
-                  ),
-                  const SizedBox(height: 16),
-                  TextField(
-                    controller: urlController,
-                    style: const TextStyle(color: Colors.white),
-                    decoration: InputDecoration(
-                      hintText: 'https://...',
-                      hintStyle: const TextStyle(color: Colors.white38),
-                      filled: true,
-                      fillColor: YTColors.surfaceLight,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                  if (isImporting)
-                    const Padding(
-                      padding: EdgeInsets.only(top: 24),
-                      child: CircularProgressIndicator(),
-                    ),
-                ],
-              ),
-              actions: [
-                if (!isImporting)
-                  TextButton(
-                    onPressed: () => Navigator.pop(context),
-                    child: const Text('Cancel', style: TextStyle(color: Colors.white70)),
-                  ),
-                if (!isImporting)
-                  ElevatedButton(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: YTColors.primary,
-                      foregroundColor: Colors.black,
-                    ),
-                    onPressed: () async {
-                      final url = urlController.text.trim();
-                      if (url.isNotEmpty) {
-                        setDialogState(() => isImporting = true);
-                        final res = await PythonService.importPlaylist(url);
-                        if (!mounted) return;
-                        setDialogState(() => isImporting = false);
-
-                        if (res is Success<Map<String, dynamic>>) {
-                          final data = res.data;
-                          final tracks = data['tracks'] as List<dynamic>;
-                          if (tracks.isNotEmpty) {
-                            final playlistName = data['title'] ?? 'Imported Playlist';
-
-                            await DatabaseService.instance.createPlaylist(playlistName);
-                            for (var t in tracks) {
-                              if (t is Map) {
-                                final trackMap = (t).map((k, v) => MapEntry(k.toString(), v?.toString() ?? ''));
-                                await DatabaseService.instance.addToPlaylist(playlistName, trackMap);
-                              }
-                            }
-                            if (!context.mounted) return;
-                            context.read<StorageBloc>().add(StorageLoadAll());
-                            Navigator.pop(context);
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text('Imported ${tracks.length} tracks to "$playlistName"'),
-                                backgroundColor: YTColors.primary,
-                                behavior: SnackBarBehavior.floating,
-                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                              ),
-                            );
-                          } else {
-                            if (!context.mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('No tracks could be found in this playlist.'),
-                                backgroundColor: Colors.redAccent,
-                              ),
-                            );
-                          }
-                        } else if (res is Failure) {
-                          if (!context.mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text((res as Failure).message),
-                              backgroundColor: Colors.redAccent,
-                            ),
-                          );
-                        }
-                      }
-                    },
-                    child: const Text('Import Now', style: TextStyle(fontWeight: FontWeight.bold)),
-                  ),
-              ],
-            );
-          },
-        );
-      },
-    ).whenComplete(urlController.dispose);
+      barrierDismissible: true,
+      builder: (_) => _ImportLinkDialog(
+        storageBloc: storageBloc,
+        messenger: messenger,
+      ),
+    );
   }
 
   @override
@@ -345,7 +240,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                               Expanded(
                                 child: BentoTile(
                                   title: 'Import',
-                                  subtitle: 'From YouTube',
+                                  subtitle: 'Song or playlist',
                                   icon: Icons.link_rounded,
                                   color: YTColors.primary,
                                   onTap: () => _showImportPlaylistDialog(context),
@@ -674,6 +569,197 @@ class _LibraryScreenState extends State<LibraryScreen> {
         color: Colors.white,
         size: 24,
       ),
+    );
+  }
+}
+
+class _ImportLinkDialog extends StatefulWidget {
+  const _ImportLinkDialog({
+    required this.storageBloc,
+    required this.messenger,
+  });
+
+  final StorageBloc storageBloc;
+  final ScaffoldMessengerState messenger;
+
+  @override
+  State<_ImportLinkDialog> createState() => _ImportLinkDialogState();
+}
+
+class _ImportLinkDialogState extends State<_ImportLinkDialog> {
+  final TextEditingController _urlController = TextEditingController();
+  bool _isImporting = false;
+
+  @override
+  void dispose() {
+    _urlController.dispose();
+    super.dispose();
+  }
+
+  void _showMessage(String message, {bool isError = false}) {
+    widget.messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            message,
+            style: isError
+                ? null
+                : const TextStyle(
+                    color: Colors.black,
+                    fontWeight: FontWeight.w600,
+                  ),
+          ),
+          backgroundColor: isError ? Colors.redAccent : YTColors.primary,
+          behavior: isError ? null : SnackBarBehavior.floating,
+          shape: isError
+              ? null
+              : RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        ),
+      );
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = clip?.text?.trim() ?? '';
+    if (text.isNotEmpty && mounted) {
+      _urlController.text = text;
+    }
+  }
+
+  Future<void> _submit() async {
+    final url = _urlController.text.trim();
+    if (url.isEmpty) return;
+
+    setState(() => _isImporting = true);
+    final res = await PythonService.importPlaylist(url);
+    if (!mounted) return;
+    setState(() => _isImporting = false);
+
+    if (res is Success<Map<String, dynamic>>) {
+      final data = res.data;
+      final rawTracks = data['tracks'] as List<dynamic>? ?? const [];
+      final tracks = rawTracks
+          .whereType<Map>()
+          .map((t) => t.map((k, v) => MapEntry(k.toString(), v?.toString() ?? '')))
+          .where((t) => (t['videoId'] ?? '').isNotEmpty)
+          .toList();
+
+      if (tracks.isEmpty) {
+        _showMessage(
+          'No playable songs could be found from this link.',
+          isError: true,
+        );
+        return;
+      }
+
+      final kind = data['kind']?.toString() ?? '';
+      if (kind == 'single') {
+        final song = tracks.first;
+        final alreadyFav =
+            widget.storageBloc.state.isFavorite(song['videoId'] ?? '');
+        widget.storageBloc.add(StorageAddFavorite(song));
+        Navigator.pop(context);
+        final songTitle =
+            song['title']?.isNotEmpty == true ? song['title']! : 'Song';
+        _showMessage(
+          alreadyFav
+              ? '"$songTitle" is already in Favorites'
+              : 'Added "$songTitle" to Favorites',
+        );
+      } else {
+        final rawTitle = data['title']?.toString().trim() ?? '';
+        final playlistName =
+            rawTitle.isNotEmpty ? rawTitle : 'Imported Playlist';
+        widget.storageBloc.add(
+          StorageImportPlaylist(name: playlistName, tracks: tracks),
+        );
+        Navigator.pop(context);
+        _showMessage('Imported ${tracks.length} tracks to "$playlistName"');
+      }
+    } else if (res is Failure) {
+      _showMessage((res as Failure).message, isError: true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: YTColors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+      ),
+      title: const Text(
+        'Import Song or Playlist',
+        style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Paste a YouTube, YouTube Music, or Spotify link. Playlists save to your library, and single songs go directly to Favorites.',
+              style: TextStyle(color: YTColors.secondary, fontSize: 13, height: 1.4),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _urlController,
+              enabled: !_isImporting,
+              style: const TextStyle(color: Colors.white),
+              decoration: InputDecoration(
+                hintText: 'https://...',
+                hintStyle: const TextStyle(color: Colors.white38),
+                filled: true,
+                fillColor: YTColors.surfaceLight,
+                suffixIcon: IconButton(
+                  tooltip: 'Paste link',
+                  icon: const Icon(
+                    Icons.content_paste_rounded,
+                    color: Colors.white70,
+                    size: 20,
+                  ),
+                  onPressed: _isImporting ? null : _pasteFromClipboard,
+                ),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+            if (_isImporting)
+              Padding(
+                padding: const EdgeInsets.only(top: 20),
+                child: Center(
+                  child: CircularProgressIndicator(color: YTColors.primary),
+                ),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        if (!_isImporting)
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel', style: TextStyle(color: Colors.white70)),
+          ),
+        if (!_isImporting)
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: YTColors.primary,
+              foregroundColor: Colors.black,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(24),
+              ),
+            ),
+            onPressed: _submit,
+            child: const Text(
+              'Import Now',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+          ),
+      ],
     );
   }
 }

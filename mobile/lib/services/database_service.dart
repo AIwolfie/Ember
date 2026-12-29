@@ -634,6 +634,27 @@ class DatabaseService {
     });
   }
 
+  Future<bool> addFavorite(Map<String, String> track) async {
+    final db = await instance.database;
+    final videoId = track['videoId'];
+    if (videoId == null || videoId.isEmpty) return false;
+
+    final existing = await db.query(
+      'favorites',
+      where: 'videoId = ?',
+      whereArgs: [videoId],
+    );
+    if (existing.isNotEmpty) return false;
+
+    await db.insert('favorites', {
+      'videoId': videoId,
+      'trackData': jsonEncode(track),
+      'timestamp': DateTime.now().millisecondsSinceEpoch,
+    });
+    _trackLists.remove('favorites');
+    return true;
+  }
+
   // --- Favorites ---
   Future<void> toggleFavorite(Map<String, String> track) async {
     final db = await instance.database;

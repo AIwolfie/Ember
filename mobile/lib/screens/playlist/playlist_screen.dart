@@ -256,7 +256,11 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                                     audioState.playerState?.playing ?? false;
                                 final isBusy = audioState.isFetchingStream;
 
-                                return ListTile(
+                                return Listener(
+                                  behavior: HitTestBehavior.translucent,
+                                  onPointerDown: (_) =>
+                                      context.read<AudioBloc>().prepareTrack(track),
+                                  child: ListTile(
                                   contentPadding: const EdgeInsets.symmetric(
                                       horizontal: 16, vertical: 4),
                                   leading: Stack(
@@ -369,13 +373,14 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
                                             ? widget.playlistName
                                             : null,
                                   ),
-                                  onTap: () {
-                                    HapticFeedback.selectionClick();
-                                    context
-                                        .read<AudioBloc>()
-                                        .add(AudioPlayQueue(tracks,
-                                            startIndex: index));
-                                  },
+                                    onTap: () {
+                                      HapticFeedback.selectionClick();
+                                      context
+                                          .read<AudioBloc>()
+                                          .add(AudioPlayQueue(tracks,
+                                              startIndex: index));
+                                    },
+                                  ),
                                 );
                               },
                             ),

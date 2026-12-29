@@ -69,8 +69,8 @@ class MainActivity: FlutterActivity() {
         }
         Python.getInstance().getModule("android_api")
     }
-    // Reserve foreground capacity even when three upcoming songs are being resolved.
-    private val streamExecutor = Executors.newFixedThreadPool(2)
+    // Reserve foreground capacity even when upcoming songs are being resolved or sockets stall.
+    private val streamExecutor = Executors.newFixedThreadPool(4)
     private val preloadExecutor = Executors.newFixedThreadPool(2)
 
     override fun provideFlutterEngine(context: Context): FlutterEngine? {
@@ -79,10 +79,17 @@ class MainActivity: FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Python clients are thread-local. Start both workers in each pool,
-        // otherwise a first tap goes to a new, cold worker.
-        repeat(2) {
+        // Python clients are thread-local. Warm workers in every pool so
+        // the first tap or preload never pays cold-start module setup.
+        repeat(4) {
             streamExecutor.execute {
+                try {
+                    module.callAttr("warmup", "stream")
+                } catch (_: Exception) {}
+            }
+        }
+        repeat(2) {
+            preloadExecutor.execute {
                 try {
                     module.callAttr("warmup", "stream")
                 } catch (_: Exception) {}
