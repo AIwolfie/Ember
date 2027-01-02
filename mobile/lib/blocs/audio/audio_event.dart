@@ -10,11 +10,18 @@ abstract class AudioEvent extends Equatable {
 class AudioPlayQueue extends AudioEvent {
   final List<Map<String, String>> tracks;
   final int startIndex;
+  final Duration? initialPosition;
+  final bool isRecovery;
 
-  const AudioPlayQueue(this.tracks, {this.startIndex = 0});
+  const AudioPlayQueue(
+    this.tracks, {
+    this.startIndex = 0,
+    this.initialPosition,
+    this.isRecovery = false,
+  });
 
   @override
-  List<Object?> get props => [tracks, startIndex];
+  List<Object?> get props => [tracks, startIndex, initialPosition, isRecovery];
 }
 
 class AudioPause extends AudioEvent {}
@@ -58,9 +65,11 @@ class AudioDominantColorUpdated extends AudioEvent {
 
 class AudioUpdateQueue extends AudioEvent {
   final List<Map<String, String>> newQueue;
-  const AudioUpdateQueue(this.newQueue);
+  final List<Map<String, String>> baseQueue;
+  final int generation;
+  const AudioUpdateQueue(this.newQueue, this.baseQueue, this.generation);
   @override
-  List<Object?> get props => [newQueue];
+  List<Object?> get props => [newQueue, baseQueue, generation];
 }
 
 class AudioPlayNext extends AudioEvent {
@@ -85,3 +94,14 @@ class AudioSetResumeState extends AudioEvent {
   List<Object?> get props => [track, positionMs];
 }
 
+class AudioToggleShuffle extends AudioEvent {}
+
+class AudioCycleRepeatMode extends AudioEvent {}
+
+class AudioReorderQueue extends AudioEvent {
+  final int oldIndex;
+  final int newIndex;
+  const AudioReorderQueue(this.oldIndex, this.newIndex);
+  @override
+  List<Object?> get props => [oldIndex, newIndex];
+}

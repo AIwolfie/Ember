@@ -1,10 +1,14 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
+import 'package:ember_flutter/blocs/audio/audio_bloc.dart';
+import 'package:ember_flutter/blocs/audio/audio_state.dart';
 import 'package:ember_flutter/services/python_service.dart';
 import 'package:ember_flutter/theme.dart';
 import 'package:ember_flutter/utils/result.dart';
+import 'package:ember_flutter/widgets/mini_player.dart';
 import 'package:ember_flutter/widgets/shared_ui.dart';
 import 'package:ember_flutter/screens/playlist/playlist_screen.dart';
 
@@ -67,6 +71,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
 
   void _playAllSongs(List<Map<String, String>> songs) {
     if (songs.isEmpty) return;
+    HapticFeedback.selectionClick();
     SharedUI.playFromList(context, songs, 0);
   }
 
@@ -173,9 +178,37 @@ class _ArtistScreenState extends State<ArtistScreen> {
             backgroundColor: YTColors.background,
             appBar: AppBar(backgroundColor: Colors.transparent, elevation: 0),
             body: Center(
-              child: Text(
-                _error ?? "Failed to load artist.",
-                style: const TextStyle(color: Colors.white54),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.error_outline_rounded, size: 48, color: Colors.white24),
+                    const SizedBox(height: 12),
+                    Text(
+                      _error ?? "Failed to load artist.",
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white54),
+                    ),
+                    const SizedBox(height: 16),
+                    ElevatedButton.icon(
+                      icon: const Icon(Icons.refresh, size: 18),
+                      label: const Text('Retry'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: YTColors.surfaceLight,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                      ),
+                      onPressed: () {
+                        setState(() {
+                          _loading = true;
+                          _error = null;
+                        });
+                        _load();
+                      },
+                    ),
+                  ],
+                ),
               ),
             ),
           );
@@ -213,7 +246,9 @@ class _ArtistScreenState extends State<ArtistScreen> {
 
         return Scaffold(
           backgroundColor: YTColors.background,
-          body: CustomScrollView(
+          body: Stack(
+            children: [
+              CustomScrollView(
             physics: const ClampingScrollPhysics(),
             slivers: [
               SliverAppBar(
@@ -313,88 +348,126 @@ class _ArtistScreenState extends State<ArtistScreen> {
                 SliverList(
                   delegate: SliverChildBuilderDelegate((context, index) {
                     final track = songs[index];
-                    return InkWell(
-                      onTap: () => SharedUI.playFromList(context, songs, index),
-                      onLongPress: () => SharedUI.showTrackOptions(context, track),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 8,
-                        ),
-                        child: Row(
-                          children: [
-                            SizedBox(
-                              width: 24,
-                              child: Text(
-                                '${index + 1}',
-                                style: const TextStyle(
-                                  color: Colors.white54,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
+                    final videoId = track['videoId'] ?? '';
+                    return BlocBuilder<AudioBloc, AudioState>(
+                      builder: (context, audioState) {
+                        final isCurrent = videoId.isNotEmpty &&
+                            audioState.currentTrack?['videoId'] == videoId;
+                        final isPlaying =
+                            audioState.playerState?.playing ?? false;
+                        final isBusy = audioState.isFetchingStream;
+
+                        return InkWell(
+                          onTapDown: (_) => context.read<AudioBloc>().prepareTrack(track),
+                          onTap: () =>
+                              SharedUI.playFromList(context, songs, index),
+                          onLongPress: () =>
+                              SharedUI.showTrackOptions(context, track),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 8,
                             ),
-                            const SizedBox(width: 8),
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(4),
-                              child: CachedNetworkImage(
-                                imageUrl: track['artworkUrl'] ?? '',
-                                width: 56,
-                                height: 56,
-                                fit: BoxFit.cover,
-                                placeholder: (c, u) => Container(
-                                  width: 56,
-                                  height: 56,
-                                  color: YTColors.surfaceLight,
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: 24,
+                                  child: isCurrent
+                                      ? (isBusy
+                                          ? SizedBox(
+                                              width: 16,
+                                              height: 16,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                                color: YTColors.primary,
+                                              ),
+                                            )
+                                          : Icon(
+                                              isPlaying
+                                                  ? Icons.equalizer
+                                                  : Icons.pause_rounded,
+                                              color: YTColors.primary,
+                                              size: 18,
+                                            ))
+                                      : Text(
+                                          '${index + 1}',
+                                          style: const TextStyle(
+                                            color: Colors.white54,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
                                 ),
-                                errorWidget: (c, e, s) => Container(
-                                  width: 56,
-                                  height: 56,
-                                  color: YTColors.surface,
-                                  child: const Icon(
-                                    Icons.music_note,
+                                const SizedBox(width: 8),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: CachedNetworkImage(
+                                    imageUrl: track['artworkUrl'] ?? '',
+                                    width: 56,
+                                    height: 56,
+                                    memCacheWidth: 160,
+                                    fit: BoxFit.cover,
+                                    placeholder: (c, u) => Container(
+                                      width: 56,
+                                      height: 56,
+                                      color: YTColors.surfaceLight,
+                                    ),
+                                    errorWidget: (c, e, s) => Container(
+                                      width: 56,
+                                      height: 56,
+                                      color: YTColors.surface,
+                                      child: const Icon(
+                                        Icons.music_note,
+                                        color: Colors.white54,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 16),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        track['title'] ?? 'Unknown',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: isCurrent
+                                              ? YTColors.primary
+                                              : Colors.white,
+                                          fontSize: 16,
+                                          fontWeight: isCurrent
+                                              ? FontWeight.bold
+                                              : FontWeight.w600,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        '${track['artist']} • ${track['duration']}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white54,
+                                          fontSize: 13,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.more_vert,
                                     color: Colors.white54,
                                   ),
+                                  onPressed: () =>
+                                      SharedUI.showTrackOptions(context, track),
                                 ),
-                              ),
+                              ],
                             ),
-                            const SizedBox(width: 16),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    track['title'] ?? 'Unknown',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '${track['artist']} • ${track['duration']}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Colors.white54,
-                                      fontSize: 13,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            IconButton(
-                              icon: const Icon(
-                                Icons.more_vert,
-                                color: Colors.white54,
-                              ),
-                              onPressed: () => SharedUI.showTrackOptions(context, track),
-                            ),
-                          ],
-                        ),
-                      ),
+                          ),
+                        );
+                      },
                     );
                   }, childCount: songs.length),
                 ),
@@ -402,7 +475,19 @@ class _ArtistScreenState extends State<ArtistScreen> {
               ],
               _buildCarousel('Albums', albums),
               _buildCarousel('Singles', singles),
-              const SliverPadding(padding: EdgeInsets.only(bottom: 150)),
+              SliverPadding(
+                padding: EdgeInsets.only(
+                  bottom: 110 + MediaQuery.of(context).padding.bottom,
+                ),
+              ),
+            ],
+          ),
+              const Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: SafeArea(top: false, child: MiniPlayer()),
+              ),
             ],
           ),
         );

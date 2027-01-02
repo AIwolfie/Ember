@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import html
+import json
 import logging
 from pathlib import Path
 import threading
@@ -168,18 +169,27 @@ BASE_OPTIONS: Dict[str, Any] = {
     "no_warnings": True,
     "noplaylist": True,
     "skip_download": True,
-    # NOTE: internal retries removed — our _probe() already does 3-attempt
-    # exponential backoff; keeping both multiplies total attempts (4×3 = 12).
+    # NOTE: internal retries removed — our _probe() controls retry attempts;
+    # keeping both multiplies total attempts.
     "retries": 0,
-    "socket_timeout": 15,
+    "socket_timeout": 10,
     "extractor_retries": 0,
-    # Use the extractor's maintained client selection and available JS runtimes.
+    "youtube_include_dash_manifest": False,
+    "youtube_include_hls_manifest": False,
+    # Use the extractor's maintained client selection and available JS runtimes on desktop.
     "js_runtimes": {"deno": {}, "node": {}},
+}
+
+FALLBACK_EXTRACTOR_ARGS: Dict[str, Any] = {
+    "youtube": {
+        "player_client": ["android", "ios"],
+        "player_skip": ["webpage", "configs", "js"],
+    }
 }
 
 
 class StreamResolver:
-    """Thin yt-dlp wrapper with retry backoff. Every call is synchronous — jobs run it off-thread."""
+    """Thin yt-dlp wrapper with persistent connection pooling and fast failover."""
 
     def __init__(
         self,
@@ -192,7 +202,48 @@ class StreamResolver:
             self.options.update(overrides)
         self.cache = cache if cache is not None else StreamCache()
         self.disk_cache = disk_cache
+        self._ydl_pool: Dict[str, Any] = {}
+        self._ydl_lock = threading.Lock()
         check_ytdlp_freshness()
+
+    def _pool_key(self, opts: Dict[str, Any]) -> str:
+        return f"{opts.get('format', '')}|{json.dumps(opts.get('extractor_args', {}), sort_keys=True)}"
+
+    def _get_ydl(self, opts: Dict[str, Any]) -> Any:
+        key = self._pool_key(opts)
+        with self._ydl_lock:
+            ydl = self._ydl_pool.get(key)
+            if ydl is None:
+                ydl = yt_dlp.YoutubeDL(opts)
+                self._ydl_pool[key] = ydl
+            return ydl
+
+    def _drop_ydl(self, opts: Dict[str, Any]) -> None:
+        key = self._pool_key(opts)
+        with self._ydl_lock:
+            ydl = self._ydl_pool.pop(key, None)
+        if ydl is not None:
+            try:
+                ydl.close()
+            except Exception:
+                pass
+
+    def warmup(self) -> None:
+        """Pre-initialize primary YoutubeDL instance so first playback tap skips setup."""
+        try:
+            self._get_ydl(dict(self.options))
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        with self._ydl_lock:
+            pool = list(self._ydl_pool.values())
+            self._ydl_pool.clear()
+        for ydl in pool:
+            try:
+                ydl.close()
+            except Exception:
+                pass
 
     def set_quality_mode(self, mode: str) -> None:
         """Toggle between 'studio' (Opus 48kHz / FLAC priority) and 'standard' (AAC / M4A)."""
@@ -202,27 +253,36 @@ class StreamResolver:
             self.options["format"] = FORMAT_STANDARD
         log.info("Stream resolver audio quality set to %s (%s)", mode, self.options["format"])
 
-    def _probe(self, target: str, max_attempts: int = 3) -> Dict[str, Any]:
-        """Extract info from yt-dlp with retries and exponential backoff."""
+    def _probe(
+        self,
+        target: str,
+        max_attempts: int = 2,
+        options_override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Extract info from yt-dlp reusing persistent HTTP connection pools."""
+        opts = dict(self.options)
+        if options_override:
+            opts.update(options_override)
         last_exc: Optional[Exception] = None
         for attempt in range(1, max_attempts + 1):
             try:
-                with yt_dlp.YoutubeDL(self.options) as ydl:
-                    data = ydl.extract_info(target, download=False)
-                    if isinstance(data, dict):
-                        return data
-                    raise RuntimeError("unexpected response structure from extractor")
+                ydl = self._get_ydl(opts)
+                data = ydl.extract_info(target, download=False)
+                if isinstance(data, dict):
+                    return data
+                raise RuntimeError("unexpected response structure from extractor")
             except Exception as exc:
                 last_exc = exc
                 # Age gate and bot check are not transient — retrying just burns
-                # ~10s of dead air before failing anyway. Bail on the first hit.
+                # dead air before failing anyway. Bail on the first hit.
                 if _is_permanent_failure(exc):
                     log.warning("stream probe %r blocked permanently: %s", target, exc)
                     raise
+                self._drop_ydl(opts)
                 if attempt < max_attempts:
-                    sleep_sec = 0.5 * (2 ** (attempt - 1))
+                    sleep_sec = 0.2 * (2 ** (attempt - 1))
                     log.warning(
-                        "stream probe %r attempt %d/%d failed: %s. Retrying in %.1fs...",
+                        "stream probe %r attempt %d/%d failed: %s. Retrying in %.2fs...",
                         target,
                         attempt,
                         max_attempts,
@@ -267,15 +327,32 @@ class StreamResolver:
             return cached, "", False
 
         target = WATCH_URL.format(video_id)
+        url: Optional[str] = None
+        last_err: str = ""
         try:
-            info = self._probe(target)
+            # Single fast attempt on primary client; on failure immediately fall back
+            info = self._probe(target, max_attempts=1)
+            url = self._pick_url(info)
         except Exception as exc:
-            log.error("stream resolve failed for %s: %s", video_id, exc)
-            return None, str(exc), _is_permanent_failure(exc)
+            log.warning("primary stream resolve failed for %s: %s", video_id, exc)
+            if _is_permanent_failure(exc):
+                return None, str(exc), True
+            last_err = str(exc)
 
-        url = self._pick_url(info)
         if not url:
-            return None, "no playable audio stream was returned", False
+            try:
+                fallback_info = self._probe(
+                    target,
+                    max_attempts=1,
+                    options_override={"extractor_args": FALLBACK_EXTRACTOR_ARGS},
+                )
+                url = self._pick_url(fallback_info)
+            except Exception as exc:
+                log.error("stream resolve failed for %s: %s", video_id, exc)
+                return None, str(exc), _is_permanent_failure(exc)
+
+        if not url:
+            return None, last_err or "no playable audio stream was returned", False
         self.cache.put(video_id, url)
         return url, "", False
 

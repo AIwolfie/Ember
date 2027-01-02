@@ -42,8 +42,18 @@ void showEqualizerSheet(BuildContext context) {
             ),
             const SizedBox(height: 24),
             FutureBuilder<AndroidEqualizerParameters>(
-              future: equalizer.parameters,
+              future: equalizer.parameters.timeout(const Duration(seconds: 2)),
               builder: (context, snapshot) {
+                if (snapshot.hasError) {
+                  return const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 20),
+                    child: Text(
+                      'Equalizer is unavailable for the active audio output.',
+                      style: TextStyle(color: Colors.white70),
+                      textAlign: TextAlign.center,
+                    ),
+                  );
+                }
                 if (!snapshot.hasData) {
                   return CircularProgressIndicator(color: YTColors.primary);
                 }

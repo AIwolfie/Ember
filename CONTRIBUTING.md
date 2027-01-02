@@ -44,7 +44,7 @@ When proposing changes or writing code for Ember, keep our three core tenets in 
 
 ## ☕ &nbsp; Getting Started
 
-Ember is built specifically for **Windows 10 & 11** with **Python 3.10 through 3.13**.
+Desktop CI tests **Python 3.11 through 3.13** on Windows. The current yt-dlp dependency requires Python 3.11 or newer.
 
 ### 1. Clone & Set Up
 
